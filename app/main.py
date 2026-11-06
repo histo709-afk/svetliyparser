@@ -27,6 +27,7 @@ from app.telethon_client.client import (
 )
 from app.services.join_queue import run_join_queue
 from app.services.sync_service import poll_sources
+from app.services.workspace_media import serve as serve_workspace_media
 from app.telethon_client.listener import fix_all_stale_ids, run_listener
 
 # Configure structlog
@@ -160,6 +161,7 @@ async def start_telethon(bot: Bot) -> None:
         # run concurrently
         await asyncio.gather(
             run_listener(client),
+            serve_workspace_media(client),
             poll_sources(client),
             run_join_queue(client, bot, lambda text: alert_admins(bot, text)),
             client.run_until_disconnected(),
