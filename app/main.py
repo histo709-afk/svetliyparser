@@ -102,7 +102,7 @@ async def start_aiogram_bot(bot: Bot, redis_client) -> None:
     await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
 
 
-async def start_telethon(bot: Bot, redis_client) -> None:
+async def start_telethon(bot: Bot) -> None:
     """Start the userbot, or report clearly why it could not start.
 
     A dead session used to raise straight out of asyncio.gather and take the
@@ -167,7 +167,7 @@ async def start_telethon(bot: Bot, redis_client) -> None:
         # run concurrently
         await asyncio.gather(
             run_listener(client),
-            serve_workspace_media(client, bot, redis_client),
+            serve_workspace_media(client),
             poll_sources(client),
             run_join_queue(client, bot, lambda text: alert_admins(bot, text)),
             client.run_until_disconnected(),
@@ -222,7 +222,7 @@ async def main() -> None:
         # return_exceptions keeps one half's failure from cancelling the other:
         # the management bot has to outlive the userbot to be any use.
         results = await asyncio.gather(
-            start_telethon(bot, redis_client),
+            start_telethon(bot),
             start_aiogram_bot(bot, redis_client),
             return_exceptions=True,
         )

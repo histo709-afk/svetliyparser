@@ -1,6 +1,6 @@
 """Bounded, read-only media bridge using the already connected parser client.
 
-The media endpoint never sends messages. A separate signed Kazan route uses the same server.
+Never creates another Telegram session, joins chats, or sends messages.
 Only explicitly configured destination channels can be read.
 """
 from __future__ import annotations
@@ -80,16 +80,12 @@ def make_app(client, token, channels):
     return app
 
 
-async def serve(client,bot=None,redis=None):
+async def serve(client):
     token = os.getenv('WORKSPACE_MEDIA_TOKEN','')
     channels = {v.strip() for v in os.getenv('WORKSPACE_MEDIA_CHANNELS','').split(',') if v.strip().startswith('-100')}
     if len(token)<32 or not channels:
         return
-    app = make_app(client,token,channels)
-    if bot is not None and redis is not None and os.getenv('RAILWAY_SERVICE_ID') == '9f660419-2b43-4fe7-927a-49208f76ccf1':
-        from app.services.kazan_live import register
-        register(app,client,bot,redis)
-    runner = web.AppRunner(app,access_log=None)
+    runner = web.AppRunner(make_app(client,token,channels),access_log=None)
     try:
         await runner.setup()
         await web.TCPSite(runner,'0.0.0.0',int(os.getenv('PORT','8080'))).start()
