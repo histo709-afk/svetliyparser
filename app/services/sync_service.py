@@ -686,11 +686,26 @@ async def _process_single_message(
                         dest.telegram_id,
                     )
                     log.info("sending_message", src=source_channel_id, msg=message.id, dest=dest.telegram_id)
-                    dest_msg_id = await send_message(
-                        telethon_client, message, dest.telegram_id, override_text=msg_text,
-                        reply_to_message_id=reply_to, entities=entities,
-                        reply_markup=convert_reply_markup(getattr(message, "reply_markup", None)),
-                    )
+                    async def send_copy():
+                        return await send_message(
+                            telethon_client, message, dest.telegram_id, override_text=msg_text,
+                            reply_to_message_id=reply_to, entities=entities,
+                            reply_markup=convert_reply_markup(getattr(message, "reply_markup", None)),
+                        )
+                    if (source_channel_id, dest.telegram_id) == (-1003971549560, -1004489362200):
+                        from app.services.kazan_live import LOCK, already_sent
+                        async with LOCK:
+                            try:
+                                async with asyncio.timeout(2):
+                                    async with await _get_redis() as store:
+                                        if await already_sent(store, msg_text):
+                                            log.info("kazan_driver_duplicate", msg=message.id)
+                                            return
+                            except Exception as exc:
+                                log.warning("kazan_driver_lookup_failed", reason=type(exc).__name__)
+                            dest_msg_id = await send_copy()
+                    else:
+                        dest_msg_id = await send_copy()
                 if dest_msg_id is None:
                     err = f"Forward failed: src_channel={source_channel_id} src_msg={message.id} dest={dest.telegram_id}"
                     log.error("forward_failed", src=source_channel_id, msg=message.id, dest=dest.telegram_id)
