@@ -17,7 +17,7 @@ async def setup_ufa(client, bot):
         raise ValueError("Unexpected Ufa source")
     # Use the same numeric lookup as the poller. Dry run, never send samples.
     recent = await client.get_messages(SOURCE, limit=10)
-    samples = [card for m in recent if (card := clean_card(m.message or "", m.entities))]
+    samples = [card for m in recent if (card := clean_card(getattr(m, "message", "") or "", getattr(m, "entities", None)))]
     links = sum(isinstance(e, MessageEntityTextUrl) for _, items in samples for e in items)
     log.info("ufa_fuel_sample", src=SOURCE, total=len(recent), cards=len(samples), links=links,
              newest=recent[0].id if recent else None)

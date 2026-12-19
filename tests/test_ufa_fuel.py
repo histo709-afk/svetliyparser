@@ -33,3 +33,18 @@ class TestCard(unittest.TestCase):
         for text in (FOOTER, "Купи бензин 95", "Реклама\n" + FIRST,
                      "⛽️ В наличии\n🟢 95 — @bot\n📍 Уфа\n🗺 Проложить маршрут"):
             self.assertIsNone(clean_card(text, []))
+
+    def test_withdrawal(self):
+        text = FIRST + SECOND.replace('🟢', '🟠')
+        links = [route(FIRST, "https://yandex.ru/maps/?pt=56,54"),
+                 route(text, "https://yandex.ru/maps/?pt=55,54")]
+        self.assertEqual(clean_card(text, links), (text, links))
+        warning = "⚠️ Отбой — бензин уже разобрали."
+        post = text + "\n\n" + warning + " Актуальное — в закрепе." + FOOTER
+        self.assertIsNone(clean_card(post, links))
+        edited, kept = clean_card(post, links, editing=True)
+        self.assertEqual(edited, text.replace("⛽️ В наличии", warning))
+        self.assertEqual(len(kept), 2)
+        for e in kept:
+            self.assertEqual(add_surrogate(edited)[e.offset:e.offset+e.length], "Проложить маршрут")
+        self.assertEqual(links[0].offset, route(FIRST, "").offset)

@@ -746,7 +746,7 @@ async def handle_edited_message(
                         if source_channel_id == ufa_fuel.PREVIOUS:
                             continue
                         if source_channel_id == ufa_fuel.SOURCE:
-                            card = ufa_fuel.clean_card(text, entities)
+                            card = ufa_fuel.clean_card(text, entities, editing=True)
                             if card:
                                 await send_fuel_card(copy.dest_channel_id, *card, edit_id=copy.dest_message_id)
                             continue
@@ -847,7 +847,18 @@ async def _init_last_seen(client: TelegramClient) -> None:
         sources = await repo.list_active_sources()
 
     log.info("init_last_seen_start", count=len(sources))
+    # Priming hundreds of other sources can take several minutes. Use the
+    # normal poller here too, serially, until the regular cycle takes over.
+    fuel_active = any(s.telegram_id == ufa_fuel.SOURCE for s in sources)
+    if fuel_active:
+        _last_seen.setdefault(ufa_fuel.SOURCE, 0)
+    next_fuel_check = 0.0
     for source in sources:
+        if fuel_active and time.monotonic() >= next_fuel_check:
+            await _poll_batch(client, [ufa_fuel.SOURCE])
+            next_fuel_check = time.monotonic() + 90
+        if source.telegram_id == ufa_fuel.SOURCE:
+            continue
         try:
             try:
                 msgs = await client.get_messages(source.telegram_id, limit=STARTUP_CATCHUP_COUNT)
@@ -936,6 +947,31 @@ async def _poll_batch(client: TelegramClient, telegram_ids: List[int]) -> None:
     await asyncio.gather(*(poll(tid) for tid in telegram_ids))
 
 
+# Public sources can be polled without a subscription. In that case Telegram
+# may not push edits. Recheck withdrawals in the same history request.
+_ufa_withdrawals: set[int] = set()
+
+
+async def _check_ufa_withdrawals(messages, last_id):
+    _ufa_withdrawals.intersection_update(m.id for m in messages)
+    for m in messages:
+        if (last_id and m.id > last_id) or m.id in _ufa_withdrawals or not ufa_fuel.sold_out(getattr(m, "message", "")):
+            continue
+        async with async_session_factory() as session:
+            target = await MessageRepository(session).find_copy_for_dest(ufa_fuel.SOURCE, m.id, ufa_fuel.DEST)
+        if target:
+            card = ufa_fuel.clean_card(m.message, m.entities, editing=True)
+            if card:
+                try:
+                    await send_fuel_card(ufa_fuel.DEST, *card, edit_id=target.dest_message_id)
+                    log.info("ufa_fuel_withdrawn", msg=m.id)
+                except Exception as exc:
+                    if "not modified" not in str(exc).lower():
+                        log.warning("ufa_fuel_edit_failed", msg=m.id, reason=type(exc).__name__)
+                        continue
+        _ufa_withdrawals.add(m.id)
+
+
 async def _poll_one(client: TelegramClient, source_channel_id: int) -> None:
     """Fetch recent messages from one source channel and process any new ones."""
     # A source added while the service runs (the join queue, /addquick, an
@@ -947,15 +983,25 @@ async def _poll_one(client: TelegramClient, source_channel_id: int) -> None:
     first_sight = source_channel_id not in _last_seen
     last_id = _last_seen.get(source_channel_id, 0)
 
+    fuel = source_channel_id == ufa_fuel.SOURCE
+    window = {"limit": 20} if fuel else {"limit": 5, "min_id": last_id}
     try:
-        messages = await client.get_messages(source_channel_id, limit=5, min_id=last_id)
+        messages = await client.get_messages(source_channel_id, **window)
     except ValueError:
         # Entity not in cache — try to force-resolve it, then retry once
         try:
             entity = await client.get_entity(source_channel_id)
-            messages = await client.get_messages(entity, limit=5, min_id=last_id)
+            messages = await client.get_messages(entity, **window)
         except Exception:
             raise ValueError(f"Could not resolve channel {source_channel_id}")
+    if fuel:
+        await _check_ufa_withdrawals(messages, last_id)
+        cutoff = datetime.now(timezone.utc) - STARTUP_CATCHUP_MAX_AGE
+        messages = sorted((m for m in messages if m.id > last_id), key=lambda m: m.id)
+        if last_id == 0 and messages and not first_sight:
+            _last_seen[source_channel_id] = messages[-1].id
+            messages = [m for m in messages if m.date and m.date >= cutoff]
+        log.info("ufa_fuel_polled", cursor=last_id, fresh=len(messages))
     if first_sight:
         _last_seen[source_channel_id] = max((m.id for m in messages), default=0)
         log.info("poll_source_primed", source=source_channel_id, cursor=_last_seen[source_channel_id])
