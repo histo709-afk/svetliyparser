@@ -55,4 +55,7 @@ class TestDriver(IsolatedAsyncioTestCase):
                 self.assertEqual(args['chat_id'],k.DEST)
                 self.assertIn('🟢 95 — Татнефть',args['text'])
                 self.assertIn('https://yandex.ru/maps/',args['text'])
+                self.assertTrue(args['disable_web_page_preview'])
+                self.assertTrue(args['text'].endswith('>Где бензин</a> · '
+                    '<a href="https://www.youtube.com/@d_tylnyi">Автор сервиса</a>'))
                 self.assertTrue(await k.already_sent(store,msg.message.replace('92','95')))

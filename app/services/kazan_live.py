@@ -53,7 +53,7 @@ def render(c, now):
             f"📍 {html.escape(c['address'])} · 🕒 {age}\n"
             f'🗺 <a href="{html.escape(url)}">Проложить маршрут</a>\n\n'
             '<a href="https://gde-benzin.ru/">Где бензин</a> · '
-            '<a href="https://www.youtube.com/@d_tylnyi">Автор проекта — Дмитрий Тыльный</a>')
+            '<a href="https://www.youtube.com/@d_tylnyi">Автор сервиса</a>')
 
 
 def address(s):
