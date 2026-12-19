@@ -156,6 +156,12 @@ async def start_telethon(bot: Bot) -> None:
     log.info("dialogs_synced")
     # Fix all stale telegram_ids using dialog entity cache (no flood limits)
     await fix_all_stale_ids(client)
+    if os.getenv("RAILWAY_SERVICE_ID") == "9f660419-2b43-4fe7-927a-49208f76ccf1":
+        from app.services.ufa_setup import setup_ufa
+        try:
+            await asyncio.wait_for(setup_ufa(client, bot), timeout=20)
+        except Exception as exc:
+            log.error("ufa_fuel_setup_failed", reason=type(exc).__name__)
     try:
         # run_listener, poll_sources, the join queue and run_until_disconnected
         # run concurrently

@@ -191,6 +191,19 @@ def convert_reply_markup(telethon_reply_markup) -> Optional[InlineKeyboardMarkup
     return InlineKeyboardMarkup(inline_keyboard=keyboard) if keyboard else None
 
 
+async def send_fuel_card(destination: int, text: str, entities, edit_id=None) -> int:
+    """Text only. Never copy a link preview, attachment or advertiser keyboard."""
+    async with _get_bot() as bot:
+        args = dict(chat_id=destination, text=text, parse_mode=None,
+                    entities=convert_entities(entities, len(text.encode("utf-16-le")) // 2),
+                    disable_web_page_preview=True)
+        if edit_id is not None:
+            await bot.edit_message_text(message_id=edit_id, **args)
+            return edit_id
+        sent = await bot.send_message(**args)
+        return sent.message_id
+
+
 async def send_message(
     client,
     message,

@@ -19,7 +19,9 @@ from app.database import async_session_factory
 from app.repositories.channel_repo import ChannelRepository
 from app.repositories.message_repo import MessageRepository
 from app.repositories.route_repo import RouteRepository
+from app.services import ufa_fuel
 from app.services.forwarder import (
+    send_fuel_card,
     CAPTION_LIMIT,
     TEXT_LIMIT,
     convert_entities,
@@ -533,6 +535,8 @@ async def _flush_album(
 
             async def _forward_album_one(route):
                 dest = route.destination
+                if (source_channel_id, dest.telegram_id) == (ufa_fuel.SOURCE, ufa_fuel.DEST):
+                    return
                 caption = _album_caption(messages)
                 if await _is_banned(caption, route.id):
                     log.info("album_banned", src=source_channel_id, group=grouped_id, dest=dest.telegram_id)
@@ -642,37 +646,51 @@ async def _process_single_message(
                     log.info("message_skipped_no_media", src=source_channel_id, msg=message.id, dest=dest.telegram_id)
                     return
                 msg_text = message.message or message.text or ""
+                fuel = (source_channel_id, dest.telegram_id) == (ufa_fuel.SOURCE, ufa_fuel.DEST)
+                if fuel:
+                    # Skip pre-switch posts even if caught by startup catch-up.
+                    since = route.created_at.replace(tzinfo=timezone.utc) if not route.created_at.tzinfo else route.created_at
+                    if not message.date or message.date < since:
+                        return
+                    card = ufa_fuel.clean_card(msg_text, message.entities)
+                    if not card:
+                        log.info("ufa_fuel_skipped", msg=message.id)
+                        return
+                    msg_text, kept_entities = card
                 if await _is_banned(msg_text, route.id):
                     log.info("message_banned", src=source_channel_id, msg=message.id, dest=dest.telegram_id)
                     return
                 if not await _passes_required_keywords(msg_text, route.id):
                     log.info("message_missing_required_keyword", src=source_channel_id, msg=message.id, dest=dest.telegram_id)
                     return
-                raw_entities = list(getattr(message, "entities", None) or [])
-                msg_text, kept_entities = await _apply_replacements(msg_text, route.id, entities=raw_entities)
-                if getattr(route, "strip_footer", False):
-                    before_strip = add_surrogate(msg_text)
-                    stripped = _strip_footer(msg_text)
-                    kept_entities = _remap_entities_after_edit(kept_entities, before_strip, add_surrogate(stripped))
-                    msg_text = stripped
-                entities = convert_entities(kept_entities, len(add_surrogate(msg_text))) if kept_entities else None
-                if getattr(dest, "sign_source", False):
-                    limit = TEXT_LIMIT if getattr(message, "media", None) is None else CAPTION_LIMIT
-                    msg_text, entities = with_source_signature(
-                        msg_text, entities, source.title or str(source_channel_id),
-                        source_link(source), limit,
+                if fuel:
+                    dest_msg_id = await send_fuel_card(dest.telegram_id, msg_text, kept_entities)
+                else:
+                    raw_entities = list(getattr(message, "entities", None) or [])
+                    msg_text, kept_entities = await _apply_replacements(msg_text, route.id, entities=raw_entities)
+                    if getattr(route, "strip_footer", False):
+                        before_strip = add_surrogate(msg_text)
+                        stripped = _strip_footer(msg_text)
+                        kept_entities = _remap_entities_after_edit(kept_entities, before_strip, add_surrogate(stripped))
+                        msg_text = stripped
+                    entities = convert_entities(kept_entities, len(add_surrogate(msg_text))) if kept_entities else None
+                    if getattr(dest, "sign_source", False):
+                        limit = TEXT_LIMIT if getattr(message, "media", None) is None else CAPTION_LIMIT
+                        msg_text, entities = with_source_signature(
+                            msg_text, entities, source.title or str(source_channel_id),
+                            source_link(source), limit,
+                        )
+                    reply_to = await _resolve_reply_to(
+                        msg_repo, source_channel_id,
+                        getattr(getattr(message, "reply_to", None), "reply_to_msg_id", None),
+                        dest.telegram_id,
                     )
-                reply_to = await _resolve_reply_to(
-                    msg_repo, source_channel_id,
-                    getattr(getattr(message, "reply_to", None), "reply_to_msg_id", None),
-                    dest.telegram_id,
-                )
-                log.info("sending_message", src=source_channel_id, msg=message.id, dest=dest.telegram_id)
-                dest_msg_id = await send_message(
-                    telethon_client, message, dest.telegram_id, override_text=msg_text,
-                    reply_to_message_id=reply_to, entities=entities,
-                    reply_markup=convert_reply_markup(getattr(message, "reply_markup", None)),
-                )
+                    log.info("sending_message", src=source_channel_id, msg=message.id, dest=dest.telegram_id)
+                    dest_msg_id = await send_message(
+                        telethon_client, message, dest.telegram_id, override_text=msg_text,
+                        reply_to_message_id=reply_to, entities=entities,
+                        reply_markup=convert_reply_markup(getattr(message, "reply_markup", None)),
+                    )
                 if dest_msg_id is None:
                     err = f"Forward failed: src_channel={source_channel_id} src_msg={message.id} dest={dest.telegram_id}"
                     log.error("forward_failed", src=source_channel_id, msg=message.id, dest=dest.telegram_id)
@@ -724,6 +742,14 @@ async def handle_edited_message(
             for copy in copies:
                 try:
                     await asyncio.sleep(0.3)
+                    if copy.dest_channel_id == ufa_fuel.DEST:
+                        if source_channel_id == ufa_fuel.PREVIOUS:
+                            continue
+                        if source_channel_id == ufa_fuel.SOURCE:
+                            card = ufa_fuel.clean_card(text, entities)
+                            if card:
+                                await send_fuel_card(copy.dest_channel_id, *card, edit_id=copy.dest_message_id)
+                            continue
                     await telethon_client.edit_message(
                         entity=copy.dest_channel_id,
                         message=copy.dest_message_id,
@@ -1007,6 +1033,8 @@ async def _process_album_poll(
 
             async def _fwd(route):
                 dest = route.destination
+                if (source_channel_id, dest.telegram_id) == (ufa_fuel.SOURCE, ufa_fuel.DEST):
+                    return
                 first_text = _album_caption(messages)
                 if await _is_banned(first_text, route.id):
                     log.info("album_banned", src=source_channel_id, group=grouped_id, dest=dest.telegram_id)
