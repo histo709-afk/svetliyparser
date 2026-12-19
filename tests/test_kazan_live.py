@@ -61,3 +61,22 @@ class TestDriver(IsolatedAsyncioTestCase):
                 self.assertEqual(args['text'].count('https://'),1)
                 self.assertTrue(await k.already_sent(store,msg.message.replace('92','95')))
                 self.assertTrue(await k.already_sent(store,msg.message.replace('92','95').replace('Азина','ул. Азина')))
+
+                note=dict(c,kind=k.NOTICE,id=24950538467629190361602899858,lat=55.81897287,
+                          lon=49.12575781,address='Чистопольская улица, 46А')
+                date=datetime(2026,12,19,22,32,tzinfo=k.MSK).timestamp()
+                note.update(ts=int(date),at=date-10,until=date+90)
+                with patch.object(k.time,'time',return_value=date):
+                    for bad in [dict(at=date-121),dict(grades=['95']),dict(id=123),dict(address='Азина, 101А')]:
+                        self.assertEqual((await post(dict(note,**bad))).status,400)
+                    self.assertEqual((await post(note,False)).status,403)
+                    self.assertEqual((await (await post(note)).json())['state'],'sent')
+                    self.assertEqual((await (await post(note)).json())['state'],'reserved')
+                    self.assertEqual(bot.send_message.await_count,2)
+                    text=bot.send_message.call_args.kwargs['text']
+                    self.assertIn('свежего подтверждения',text)
+                    self.assertNotIn('В наличии',text)
+                    self.assertEqual(text.count('https://'),1)
+                    msg.date=datetime.fromtimestamp(date,k.MSK)
+                    msg.message=text
+                    self.assertEqual((await (await post(note)).json())['state'],'duplicate')

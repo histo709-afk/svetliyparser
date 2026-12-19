@@ -8,6 +8,7 @@ import logging
 import math
 import re
 import time
+from datetime import datetime, timezone, timedelta
 from urllib.parse import parse_qs, urlsplit
 
 from aiohttp import web
@@ -22,14 +23,26 @@ LOCK = asyncio.Lock()
 log = logging.getLogger(__name__)
 
 
+# A separately authorized freshness notice can never be rendered as available.
+NOTICE = 'kazan-status-unconfirmed'
+MSK = timezone(timedelta(hours=3))
+
+
 def validate(card, now):
     if not isinstance(card, dict) or type(card.get('ts')) is not int or abs(now-card['ts']) > 60:
         raise ValueError()
     if card.get('kind') == 'check':
         return
-    if card.get('kind') != 'kazan-petrol-v2' or type(card.get('id')) is not int or card['id'] <= 0:
+    if card.get('kind') not in ('kazan-petrol-v2', NOTICE) or type(card.get('id')) is not int or card['id'] <= 0:
         raise ValueError()
     if not all(type(card[k]) in (int,float) and math.isfinite(card[k]) for k in ('lat','lon','at','until')):
+        raise ValueError()
+    if card['kind'] == NOTICE and (card['id'] != 24950538467629190361602899858
+            or card['grades'] != ['92', '95'] or card['brand'] != 'Татнефть'
+            or card['address'] != 'Чистопольская улица, 46А'
+            or (card['lat'],card['lon']) != (55.81897287,49.12575781)
+            or datetime.fromtimestamp(now,MSK).date().isoformat() != '2026-12-19'
+            or now-card['at'] > 120):
         raise ValueError()
     if not (55.60 < card['lat'] < 55.94 and 48.82 < card['lon'] < 49.39):
         raise ValueError()
@@ -50,6 +63,12 @@ def render(c, now):
     mins = int((now-c['at'])//60)
     age = f'{mins} мин назад' if mins else f"{max(0,int(now-c['at']))} сек назад"
     url = f"https://yandex.ru/maps/?pt={c['lon']:.6f},{c['lat']:.6f}&z=17&rtext=~{c['lat']:.6f},{c['lon']:.6f}&rtt=auto"
+    if c['kind'] == NOTICE:
+        stamp = datetime.fromtimestamp(c['at'], MSK).strftime('%H:%M')
+        return ('⛽ <b>Татнефть</b>\n📍 Чистопольская улица, 46А\n\n'
+                f'🕒 На {stamp} свежего подтверждения наличия АИ-92 и АИ-95 нет. '
+                'Вечерняя отметка уже устарела. Перед поездкой уточните наличие на АЗС.\n\n'
+                f'🗺 <a href="{html.escape(url)}">Проложить маршрут</a>')
     return ('⛽ <b>В наличии</b>\n\n'
             f"🟢 {', '.join(c['grades'])} — {html.escape(c['brand'])}\n"
             f"📍 {html.escape(c['address'])} · 🕒 {age}\n"
@@ -118,6 +137,20 @@ async def deliver(client,bot,redis,c):
         return dict(state='ready',channel=DEST,bot=username,can_post=True,latest=history[0].id)
     now=time.time()
     validate(c,now)
+    if c['kind'] == NOTICE:
+        key = f"kzn:notice:{c['id']}:20261219"
+        for m in history:
+            if now - m.date.timestamp() > 4*3600:
+                continue
+            if address(c['address']) in address(m.message or ''):
+                return dict(state='duplicate', post=m.id)
+        if not await redis.set(key,'pending',nx=True,ex=86400):
+            return dict(state='reserved')
+        sent = await bot.send_message(chat_id=DEST, text=render(c, now), parse_mode='HTML',
+                                      disable_web_page_preview=True)
+        await redis.set(key,str(sent.message_id),ex=86400)
+        log.info('kazan_notice_sent dest=%s post=%s',DEST,sent.message_id)
+        return dict(state='sent',post=sent.message_id)
     found=recent_grades(c,history,now)
     keys={g:f"kzn:driver:v2:{c['id']}:{g}" for g in c['grades'] if g not in found}
     if not keys:
