@@ -1,0 +1,58 @@
+import base64
+import json
+import time
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, patch
+from unittest import IsolatedAsyncioTestCase
+from datetime import datetime, timezone
+from aiohttp import web
+from aiohttp.test_utils import TestClient,TestServer
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from telethon.tl.types import InputPeerChannel
+from app.services import kazan_live as k
+
+
+class TestDriver(IsolatedAsyncioTestCase):
+    async def test_send(self):
+        now=int(time.time())
+        c=dict(kind='driver',ts=now,id=33,at=now-60,until=now+2500,lat=55.784,lon=49.12,
+               brand='Татнефть',address='улица Азина, 101А',grades=['92','95'])
+        bot=NS(get_me=AsyncMock(return_value=NS(id=10,username='test')),
+               get_chat=AsyncMock(return_value=NS(id=k.DEST,username=k.CHANNEL,type='channel')),
+               get_chat_member=AsyncMock(return_value=NS(can_post_messages=True)),
+               send_message=AsyncMock(return_value=NS(message_id=55)))
+        msg=NS(message='В наличии\n🟢 92 — Татнефть\n📍 Азина, 101А · 🕒 5 мин назад',date=datetime.now(timezone.utc),entities=[],id=33)
+        client=NS(get_input_entity=AsyncMock(return_value=InputPeerChannel(4489362200,42)),
+                  get_messages=AsyncMock(return_value=[msg]))
+        cache={}
+        async def set_key(key,value,nx=False,ex=None):
+            if nx and key in cache:return False
+            cache[key]=value
+            return True
+        async def mget(keys):return [cache.get(key) for key in keys]
+        store=NS(set=set_key,mget=mget)
+        app=web.Application(client_max_size=2048)
+        k.register(app,client,bot,store)
+        private=Ed25519PrivateKey.generate()
+        with patch.object(k,'KEY',private.public_key()):
+            async with TestClient(TestServer(app)) as api:
+                async def post(card,signed=True):
+                    raw=json.dumps(card).encode()
+                    headers={'X-Kazan-Signature':base64.b64encode(private.sign(raw)).decode()} if signed else {}
+                    return await api.post('/kazan/driver',data=raw,headers=headers)
+                self.assertEqual((await post(c,False)).status,403)
+                for bad in [dict(at=now-3000),dict(kind='parser'),dict(address=''),dict(grades=['ДТ']),dict(lat=56),dict(brand='подпишись')]:
+                    self.assertEqual((await post(dict(c,**bad))).status,400)
+                self.assertEqual((await (await post(dict(ts=now,kind='check'))).json())['state'],'ready')
+                bot.get_chat_member.return_value.can_post_messages=False
+                self.assertEqual((await post(c)).status,503)
+                bot.send_message.assert_not_called()
+                bot.get_chat_member.return_value.can_post_messages=True
+                self.assertEqual((await (await post(c)).json())['state'],'sent')
+                self.assertEqual((await (await post(c)).json())['state'],'duplicate')
+                bot.send_message.assert_awaited_once()
+                args=bot.send_message.call_args.kwargs
+                self.assertEqual(args['chat_id'],k.DEST)
+                self.assertIn('🟢 95 — Татнефть',args['text'])
+                self.assertIn('https://yandex.ru/maps/',args['text'])
+                self.assertTrue(await k.already_sent(store,msg.message.replace('92','95')))
