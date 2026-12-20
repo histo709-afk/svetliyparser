@@ -703,7 +703,7 @@ async def _process_single_message(
                             reply_markup=convert_reply_markup(getattr(message, "reply_markup", None)),
                         )
                     if kaz_routes:
-                        from app.services.kazan_live import LOCK, already_sent
+                        from app.services.kazan_live import LOCK, already_sent, remember_forward
                         async with LOCK:
                             try:
                                 async with asyncio.timeout(2):
@@ -714,6 +714,13 @@ async def _process_single_message(
                             except Exception as exc:
                                 log.warning("kazan_driver_lookup_failed", reason=type(exc).__name__)
                             dest_msg_id = await send_copy()
+                            if dest_msg_id and '📍' in msg_text:
+                                try:
+                                    async with asyncio.timeout(2):
+                                        async with await _get_redis() as store:
+                                            await remember_forward(store,msg_text,dest_msg_id)
+                                except Exception as exc:
+                                    log.warning("kazan_status_store_failed", reason=type(exc).__name__)
                     else:
                         dest_msg_id = await send_copy()
                 if dest_msg_id is None:

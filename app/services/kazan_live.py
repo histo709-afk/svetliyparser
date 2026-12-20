@@ -25,6 +25,7 @@ log = logging.getLogger(__name__)
 
 # A separately authorized freshness notice can never be rendered as available.
 REPORT = 'kazan-reported-v1'
+EMPTY = 'kazan-empty-v1'
 NOTICE = 'kazan-status-unconfirmed'
 MSK = timezone(timedelta(hours=3))
 
@@ -59,7 +60,7 @@ def validate(card, now):
         if type(card.get('post')) is not int or card['post'] <= 0:
             raise ValueError()
         return
-    if card.get('kind') not in ('kazan-petrol-v2', REPORT, NOTICE) or type(card.get('id')) is not int or card['id'] <= 0:
+    if card.get('kind') not in ('kazan-petrol-v2', REPORT, EMPTY, NOTICE) or type(card.get('id')) is not int or card['id'] <= 0:
         raise ValueError()
     if not all(type(card[k]) in (int,float) and math.isfinite(card[k]) for k in ('lat','lon','at','until')):
         raise ValueError()
@@ -95,9 +96,10 @@ def render(c, now):
                 f'🕒 На {stamp} свежего подтверждения наличия АИ-92 и АИ-95 нет. '
                 'Вечерняя отметка уже устарела. Перед поездкой уточните наличие на АЗС.\n\n'
                 f'🗺 <a href="{html.escape(url)}">Проложить маршрут</a>')
-    qualifier = ' (по отметке)' if c['kind'] == REPORT else ''
-    return ('⛽ <b>В наличии</b>\n\n'
-            f"🟢 {', '.join(c['grades'])} — {html.escape(c['brand'])}{qualifier}\n"
+    qualifier = ' (по отметке)' if c['kind'] in (REPORT, EMPTY) else ''
+    title, color = ('Нет в наличии', '🔴') if c['kind'] == EMPTY else ('В наличии', '🟢')
+    return (f'⛽ <b>{title}</b>\n\n'
+            f"{color} {', '.join(c['grades'])} — {html.escape(c['brand'])}{qualifier}\n"
             f"📍 {html.escape(c['address'])} · 🕒 {age}\n"
             f'🗺 <a href="{html.escape(url)}">Проложить маршрут</a>')
 
@@ -107,16 +109,37 @@ def address(s):
     return re.sub(r'\W','',s)
 
 
-def recent_grades(c, history, now):
-    found=set()
+def status_line(text):
+    match=re.search(r'(?m)^([🟢🔴])\s*((?:АИ[- ]?)?\d{2,3}(?:\s*,\s*(?:АИ[- ]?)?\d{2,3})*)'
+                    r'\s+[—–-][^\n]+\n📍️?\s*([^·🕒\n]+)',text,re.I)
+    if not match:
+        return None
+    mark='out' if match[1]=='🔴' else 'in'
+    header='Нет в наличии' if mark=='out' else 'В наличии'
+    if not re.fullmatch('(?:⛽️?\\s*)?'+header,text.strip().splitlines()[0].strip(),re.I):
+        return None
+    return mark,match[3],re.findall(r'\b(?:92|95|98|100)\b',match[2])
+
+
+def observed_at(text,posted):
+    age=re.search(r'🕒️?\s*(\d+)\s*(мин|сек)\s+назад',text)
+    return posted-int(age[1])*(60 if age[2]=='мин' else 1) if age else posted
+
+
+def recent_grades(c, history, now, exact=None):
+    # History is newest first. An intervening red card supersedes older green ones.
+    current='out' if c['kind']==EMPTY else 'in'
+    latest={}
     for m in history:
-        if now-m.date.timestamp()>2700:
+        posted=m.date.timestamp()
+        if now-posted>2700:
             continue
         text=m.message or ''
-        match=re.search(r'🟢\s*([^\n—–]+)[—–].*?📍\s*([^·🕒\n]+)',text,re.S)
-        if not match:
+        parsed=status_line(text)
+        if not parsed:
             continue
-        same=address(match[2])==address(c['address'])
+        mark,place,grades=parsed
+        same=address(place)==address(c['address'])
         for e in m.entities or []:
             try:
                 x,y=map(float,parse_qs(urlsplit(getattr(e,'url','') or '').query)['pt'][0].split(',')[:2])
@@ -124,8 +147,10 @@ def recent_grades(c, history, now):
             except (KeyError,ValueError,IndexError):
                 continue
         if same:
-            found.update(re.findall(r'\b(?:92|95|98|100)\b',match[1]))
-    return found
+            for g in grades:
+                event_time=(exact or {}).get((g,str(getattr(m,'id',''))),observed_at(text,posted))
+                latest.setdefault(g,(mark,event_time))
+    return {g for g,(mark,at) in latest.items() if mark==current or at>=c['at']}
 
 
 def address_key(place,g):
@@ -133,12 +158,36 @@ def address_key(place,g):
     return f'kzn:recent:{digest}:{g}'
 
 
+def previous(value):
+    if isinstance(value,bytes):
+        value=value.decode()
+    if not value:
+        return None,0
+    if '|' not in str(value):
+        return 'in',0
+    mark,at,_=value.split('|',2)
+    return mark,float(at)
+
+
 async def already_sent(redis,text):
-    match=re.search(r'🟢\s*([^\n—–]+)[—–].*?📍\s*([^·🕒\n]+)',text,re.S)
-    if not match or "В наличии" not in text or "очеред" in text.casefold():
+    parsed=status_line(text)
+    if not parsed or "очеред" in text.casefold():
         return False
-    keys=[address_key(match[2],g) for g in re.findall(r'\b(?:92|95|98|100)\b',match[1])]
-    return bool(keys) and all(await redis.mget(keys))
+    mark,place,grades=parsed
+    keys=[address_key(place,g) for g in grades]
+    if not keys:return False
+    observed=observed_at(text,time.time())
+    return all(old==mark or at>=observed for old,at in map(previous,await redis.mget(keys)))
+
+
+async def remember_forward(redis,text,post):
+    parsed=status_line(text)
+    if not parsed or not post or text.count('📍')!=1:
+        return
+    mark,place,grades=parsed
+    at=observed_at(text,time.time())
+    for grade in grades:
+        await redis.set(address_key(place,grade),f"{mark}|{at}|{post}",ex=2701)
 
 
 async def verify(client,bot):
@@ -239,8 +288,17 @@ async def deliver(client,bot,redis,c):
         await redis.set(key,str(sent.message_id),ex=86400)
         log.info('kazan_notice_sent dest=%s post=%s',DEST,sent.message_id)
         return dict(state='sent',post=sent.message_id)
-    found=recent_grades(c,history,now)
-    keys={g:f"kzn:driver:v2:{c['id']}:{g}" for g in c['grades'] if g not in found}
+    values=await redis.mget([address_key(c['address'],g) for g in c['grades']])
+    exact={}
+    for g,value in zip(c['grades'],values):
+        _,at=previous(value)
+        if at:
+            mid=(value.decode() if isinstance(value,bytes) else value).split('|')[-1]
+            exact[g,mid]=at
+    found=recent_grades(c,history,now,exact)
+    found.update(g for (g,_),at in exact.items() if at>=c['at'])
+    mark='out' if c['kind']==EMPTY else 'in'
+    keys={g:f"kzn:obs:v3:{c['id']}:{g}:{mark}:{c['at']}" for g in c['grades'] if g not in found}
     if not keys:
         return dict(state='duplicate')
     grades=[]
@@ -254,8 +312,8 @@ async def deliver(client,bot,redis,c):
                                 parse_mode='HTML',disable_web_page_preview=True)
     log.info('kazan_driver_sent dest=%s post=%s station=%s',DEST,sent.message_id,c['id'])
     for grade in grades:
-        await redis.set(address_key(c['address'],grade),str(sent.message_id),ex=2701)
-    if c['kind'] == REPORT:
+        await redis.set(address_key(c['address'],grade),f"{mark}|{c['at']}|{sent.message_id}",ex=2701)
+    if c['kind'] in (REPORT, EMPTY):
         # Keep the existing reservation even if the read-back is temporarily unavailable.
         verified = False
         try:

@@ -113,8 +113,41 @@ class TestDriver(IsolatedAsyncioTestCase):
             NS(message=text,entities=[NS(url=url)])]))
         ack=NS(text=text,message_id=123)
         bot=NS(send_message=AsyncMock(return_value=ack))
-        redis=NS(set=AsyncMock(return_value=True))
+        redis=NS(set=AsyncMock(return_value=True),mget=AsyncMock(return_value=[None]))
         with patch.object(k,'verify',AsyncMock(return_value=(object(),'test'))):
             result=await k.deliver(client,bot,redis,c)
         self.assertEqual(result,dict(state='sent',post=123,verified=True))
         self.assertEqual(bot.send_message.call_args.kwargs['chat_id'],k.DEST)
+
+    async def test_stock_transitions(self):
+        now=int(time.time())
+        c=dict(kind=k.EMPTY,ts=now,id=33,at=now-20,until=now+2400,lat=55.784,lon=49.12,
+               brand='Татнефть',address='улица Азина, 101А',grades=['95'])
+        k.validate(c,now)
+        text=k.render(c,now)
+        self.assertIn('Нет в наличии',text)
+        self.assertIn('🔴 95 — Татнефть (по отметке)',text)
+        self.assertEqual(text.count('https://'),1)
+        def msg(mark,at):
+            title='Нет в наличии' if mark=='🔴' else 'В наличии'
+            return NS(message=f'⛽ {title}\n\n{mark} 95 — Татнефть\n📍 ул. Азина, 101А',
+                      date=datetime.fromtimestamp(at,timezone.utc),entities=[])
+        green,red=msg('🟢',now-200),msg('🔴',now-100)
+        self.assertEqual(k.recent_grades(c,[green],now),set())
+        self.assertEqual(k.recent_grades(c,[red,green],now),{'95'})
+        restored=dict(c,kind=k.REPORT)
+        self.assertEqual(k.recent_grades(restored,[red,green],now),set())
+        self.assertEqual(k.recent_grades(dict(restored,at=now-150),[red,green],now),{'95'})
+        store=NS(mget=AsyncMock(return_value=[f'out|{now-100}|42'.encode()]))
+        self.assertTrue(await k.already_sent(store,red.message))
+        self.assertFalse(await k.already_sent(store,green.message))
+        self.assertIsNone(k.status_line('Нет данных\n🔴 95 — Татнефть\n📍 ул. Азина, 101А'))
+        values={}
+        async def set_key(key,value,ex):values[key]=value
+        async def mget(keys):return [values.get(key) for key in keys]
+        store=NS(set=set_key,mget=mget)
+        await k.remember_forward(store,green.message,100)
+        self.assertTrue(await k.already_sent(store,green.message))
+        await k.remember_forward(store,red.message,101)
+        self.assertFalse(await k.already_sent(store,green.message))
+        self.assertTrue(await k.already_sent(store,red.message))

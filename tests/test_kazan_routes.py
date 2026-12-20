@@ -72,3 +72,9 @@ class TestUpdate(IsolatedAsyncioTestCase):
         bot.edit_message_text.assert_awaited_once()
         assert bot.edit_message_text.call_args.kwargs['text']==TEXT
         bot.send_message.assert_not_called()
+
+def test_no_petrol():
+    raw=(HEADER+BODY).replace('В наличии','Нет в наличии').replace('🟢','🔴')
+    updated,links=routes.directions(raw,[])
+    assert '🔴 92, 95, 98' in updated
+    assert len(links)==1 and dest(links[0].url)=='~55.8243693,49.1565386'

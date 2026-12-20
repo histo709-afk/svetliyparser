@@ -63,7 +63,7 @@ def route_url(place, coords=None):
 
 def directions(text, entities):
     """Update each route in place. Telegram offsets are measured in UTF-16 units."""
-    if not text or not re.match(r'^\s*⛽️?\s+В наличии\b', text, re.I):
+    if not text or not re.match(r'^\s*⛽️?\s+(?:В наличии|Нет в наличии)\b', text, re.I):
         return text, entities
     matches = list(_CARD.finditer(text))
     if not matches:
