@@ -48,6 +48,73 @@ def bulletin(name):
             f'🗺 <a href="{html.escape(link)}">Проложить маршрут</a>')
 
 
+# Queue estimates expire independently of fuel availability. Never use "N мин назад" as a wait.
+QUEUE_TTL = 900
+_WAIT = re.compile(
+    r'(?:💬️?\s*)?(?:очеред[ьи]|ожидание)\s*(?:[:—]|-\s+)?\s*'
+    r'(?:(нет)|(?:(до|от|около|более|[<>~])\s*)?([0-9]{1,3})'
+    r'(?:\s*[-–—]\s*([0-9]{1,3}))?(\+?)\s*мин(?:ут[аыу]?)?\.?)', re.I)
+
+
+def wait_value(line):
+    if not isinstance(line,str):
+        return None
+    if line.strip().casefold() in ('без очереди','💬 без очереди'):
+        return 'нет'
+    match = _WAIT.fullmatch(line.strip())
+    if not match:
+        return None
+    if match[1]:
+        return 'нет'
+    low = int(match[3])
+    high = int(match[4]) if match[4] else None
+    if high is not None and (high<=low or match[2] or match[5]):
+        return None
+    if low==0 and high is None:
+        return 'нет' if not match[2] and not match[5] else None
+    prefix = match[2].lower()+' ' if match[2] else ''
+    span = f'–{high}' if high else ''
+    return f'{prefix}{low}{span}{match[5]} мин'
+
+
+def queue_line(value):
+    return '💬 Очереди нет' if value=='нет' else '💬 Очередь '+value
+
+
+def forward_wait(text):
+    lines=[x for x in text.splitlines() if x.strip().startswith('💬')]
+    return wait_value(lines[0]) if len(lines)==1 else None
+
+
+def fresh_wait(item,now,ttl=QUEUE_TTL):
+    if not isinstance(item,(tuple,list)) or len(item)!=2:
+        return None
+    at,value=item
+    if type(at) not in (int,float) or not 0<=now-at<ttl:
+        return None
+    if not isinstance(value,str) or not value or wait_value('очередь '+value)!=value:
+        return None
+    return (at,value)
+
+
+async def cached_wait(redis,brand,place,now):
+    if not brand:
+        return None
+    values=await redis.mget([station_key(brand,place,'queue')])
+    if not values or not values[0]:
+        return None
+    try:
+        return fresh_wait(json.loads(values[0]),now)
+    except (ValueError,TypeError):
+        return None
+
+
+async def save_wait(redis,brand,place,item,now):
+    if not brand or not fresh_wait(item,now):
+        return
+    await redis.set(station_key(brand,place,'queue'),json.dumps(item),ex=QUEUE_TTL)
+
+
 def validate(card, now):
     if not isinstance(card, dict) or type(card.get('ts')) is not int or abs(now-card['ts']) > 60:
         raise ValueError()
@@ -88,6 +155,8 @@ def validate(card, now):
         raise ValueError()
 
 
+    if 'queue' in card and not fresh_wait(card['queue'],now,ttl=2700):
+        raise ValueError()
     if card['kind'] == STATION:
         rows = card['observations']
         if not isinstance(rows,dict) or set(rows) != set(card['grades']):
@@ -119,9 +188,11 @@ def render(c, now):
     mins = int((now-c['at'])//60)
     age = f'{mins} мин назад' if mins else f"{max(0,int(now-c['at']))} сек назад"
     url = route_url(c['address'], (c['lat'], c['lon']))
+    wait=fresh_wait(c.get('queue'),now)
+    extra='\n'+html.escape(queue_line(wait[1])) if wait else ''
     if c['kind'] == STATION:
         body=station_text(c['brand'],c['address'],c['observations'],now)
-        return f'{html.escape(body)}\n🗺 <a href="{html.escape(url)}">Проложить маршрут</a>'
+        return f'{html.escape(body)}{extra}\n🗺 <a href="{html.escape(url)}">Проложить маршрут</a>'
     if c['kind'] == NOTICE:
         stamp = datetime.fromtimestamp(c['at'], MSK).strftime('%H:%M')
         return ('⛽ <b>Татнефть</b>\n📍 Чистопольская улица, 46А\n\n'
@@ -132,7 +203,7 @@ def render(c, now):
     title, color = ('Нет в наличии', '🔴') if c['kind'] == EMPTY else ('В наличии', '🟢')
     return (f'⛽ <b>{title}</b>\n\n'
             f"{color} {', '.join(c['grades'])} — {html.escape(c['brand'])}{qualifier}\n"
-            f"📍 {html.escape(c['address'])} · 🕒 {age}\n"
+            f"📍 {html.escape(c['address'])} · 🕒 {age}{extra}\n"
             f'🗺 <a href="{html.escape(url)}">Проложить маршрут</a>')
 
 
@@ -257,9 +328,16 @@ async def remember_rows(redis,brand,place,rows,post):
 
 async def already_sent(redis,text,posted=None):
     parsed=status_rows(text,posted or time.time())
-    if not parsed or "очеред" in text.casefold():
+    if not parsed:
         return False
     place,rows=parsed
+    if '💬' in text and rows:
+        value=forward_wait(text)
+        if not value:
+            return False
+        prior=await cached_wait(redis,legacy_brand(text),place.strip(),time.time())
+        if not prior or (prior[1]!=value and prior[0]<max(at for _,at in rows.values())):
+            return False
     keys=[address_key(place,g) for g in rows]
     if not keys:return False
     old=await redis.mget(keys)
@@ -267,6 +345,8 @@ async def already_sent(redis,text,posted=None):
 
 
 def legacy_brand(text):
+    if re.search(r'(?m)^[🟢🔴] АИ-(92|95|98|100) — (есть|нет) · 🕒',text):
+        return text.strip().splitlines()[0].lstrip('⛽️ ').strip()
     match=re.search(r'(?m)^[🟢🔴][^\n]*?\s+[—–-]\s+([^\n]+)\n📍',text)
     return match[1].strip() if match else ''
 
@@ -280,6 +360,12 @@ async def remember_forward(redis,text,post,*,timestamp=None):
     prior=await context_rows(redis,brand,place,time.time())
     updates={g:row for g,row in rows.items() if g not in prior or prior[g][1]<row[1]}
     await remember_rows(redis,brand,place,updates,post)
+    value=forward_wait(text)
+    if brand and value and rows:
+        at=max(at for _,at in rows.values())
+        old=await cached_wait(redis,brand,place.strip(),time.time())
+        if not old or old[0]<at:
+            await save_wait(redis,brand,place.strip(),(at,value),time.time())
 
 
 async def combine_forward(redis,text,entities,posted):
@@ -302,14 +388,30 @@ async def combine_forward(redis,text,entities,posted):
     if not rows or any(not 0<=now-at<2700 for mark,at in rows.values()):
         return None
     known=await context_rows(redis,brand,place,now)
+    queued=await cached_wait(redis,brand,place,now)
+    value=forward_wait(text)
+    line=lines[3] if len(lines)==5 else ''
+    if value:
+        if queued and queued[0]>max(at for _,at in rows.values()):
+            line=queue_line(queued[1])
+        elif now-max(at for _,at in rows.values())>=QUEUE_TTL:
+            line=''
+        elif not re.match(r'^💬️?\s*очеред[ьи]',line,re.I):
+            line=queue_line(value)
+    elif not line and queued:
+        line=queue_line(queued[1])
     if not (known.keys()-rows.keys()):
-        return None
+        if line==(lines[3] if len(lines)==5 else ''):
+            return None
+        body='\n'.join([lines[0],'',lines[1],lines[2]]+([line] if line else []))+'\n🗺 '
+        label='Проложить маршрут'
+        return body+label,[MessageEntityTextUrl(len(add_surrogate(body)),len(label),links[0])]
     for g,value in rows.items():
         if g not in known or value[1]>known[g][1]:
             known[g]=value
     body=station_text(brand,place,known,now)
-    if len(lines)==5:
-        body+='\n'+lines[3]
+    if line:
+        body+='\n'+line
     body+='\n🗺 '
     label='Проложить маршрут'
     return body+label,[MessageEntityTextUrl(len(add_surrogate(body)),len(label),links[0])]
@@ -424,6 +526,10 @@ async def deliver(client,bot,redis,c):
     known=await context_rows(redis,c['brand'],c['address'],now)
     superseded=set()
     found=recent_grades(c,history,now,exact,superseded=superseded)
+    old_wait=await cached_wait(redis,c['brand'],c['address'],now)
+    new_wait=fresh_wait(c.get('queue'),now)
+    if old_wait and (not new_wait or old_wait[0]>=new_wait[0]):
+        new_wait=old_wait
     reserved={}
     for g,(mark,at) in incoming.items():
         if g in superseded or any(grade==g and prior>=at for (grade,_),prior in exact.items()):
@@ -438,6 +544,12 @@ async def deliver(client,bot,redis,c):
         key=f"kzn:obs:v3:{c['id']}:{g}:{mark}:{at}"
         if await redis.set(key,'pending',nx=True,ex=2701):
             reserved[g]=(mark,at)
+    if not reserved and known and new_wait and new_wait!=old_wait and not superseded:
+        # A change in waiting time may arrive without a change of fuel grade.
+        if old_wait and old_wait[1]==new_wait[1]:
+            await save_wait(redis,c['brand'],c['address'],new_wait,now)
+        elif await redis.set(f"kzn:wait:v1:{c['id']}:{new_wait[0]}",'pending',nx=True,ex=QUEUE_TTL):
+            reserved.update(known)
     if not reserved:
         return dict(state='duplicate')
     rows={**known,**reserved}
@@ -447,12 +559,16 @@ async def deliver(client,bot,redis,c):
         mark,at=next(iter(reserved.values()))
         kind=EMPTY if mark=='out' else (REPORT if c['kind']==STATION else c['kind'])
         outgoing=dict(c,kind=kind,at=at,grades=list(reserved))
+    outgoing['queue']=new_wait
     # A timeout may already have posted. Retain the reservation in that case.
     sent=await bot.send_message(chat_id=DEST,text=render(outgoing,now),
                                 parse_mode='HTML',disable_web_page_preview=True)
     log.info('kazan_driver_sent dest=%s post=%s station=%s combined=%s',DEST,sent.message_id,c['id'],len(rows)>1)
     await remember_rows(redis,c['brand'],c['address'],rows,sent.message_id)
-    if c['kind'] in (REPORT, EMPTY, STATION) or len(rows)>1:
+    if new_wait:
+        await save_wait(redis,c['brand'],c['address'],new_wait,now)
+        log.info('kazan_queue_sent post=%s',sent.message_id)
+    if c['kind'] in (REPORT, EMPTY, STATION) or len(rows)>1 or new_wait:
         # Keep the existing reservation even if the read-back is temporarily unavailable.
         verified = False
         try:

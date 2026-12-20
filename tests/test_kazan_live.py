@@ -156,7 +156,7 @@ class TestDriver(IsolatedAsyncioTestCase):
         now=int(time.time())
         c=dict(kind=k.STATION,ts=now,id=33,at=now-80,until=now+2440,lat=55.784,lon=49.12,
                brand='Татнефть',address='улица Азина, 101А',grades=['92','95'],
-               observations={'95':['in',now-80],'92':['out',now-240]})
+               observations={'95':['in',now-80],'92':['out',now-240]},queue=[now-80,'10 мин'])
         k.validate(c,now)
         for bad in ({'95':['in',now-80]},dict(c['observations'],**{'92':['out',now-2800]}),
                     dict(c['observations'],**{'95':['maybe',now-80]})):
@@ -189,15 +189,22 @@ class TestDriver(IsolatedAsyncioTestCase):
             self.assertIn('🔴 АИ-92 — нет · 🕒 4 мин назад',text)
             self.assertEqual(text.count('href='),1)
             self.assertEqual(text.count('📍'),1)
+            self.assertEqual(text.count('💬 Очередь 10 мин'),1)
             self.assertEqual(k.recent_grades(c,history,now),{'92','95'})
             self.assertTrue(await k.already_sent(redis,history[0].text))
+            revised=dict(c,queue=[now-40,'40 мин'])
+            self.assertTrue((await k.deliver(client,bot,redis,revised))['verified'])
+            self.assertEqual(history[0].text.count('💬 Очередь 40 мин'),1)
+            self.assertEqual((await k.deliver(client,bot,redis,revised))['state'],'duplicate')
             restored=dict(c,kind=k.REPORT,grades=['92'],at=now-10)
+            restored.pop('queue')
             self.assertTrue((await k.deliver(client,bot,redis,restored))['verified'])
             self.assertIn('🟢 АИ-92 — есть',history[0].text)
             self.assertIn('🟢 АИ-95 — есть',history[0].text)
             self.assertNotIn('🔴',history[0].text)
             self.assertEqual((await k.deliver(client,bot,redis,c))['state'],'duplicate')
-            self.assertEqual(bot.send_message.await_count,2)
+            self.assertIn('💬 Очередь 40 мин',history[0].text)
+            self.assertEqual(bot.send_message.await_count,3)
 
     async def test_forward_station(self):
         now=int(time.time())
@@ -217,3 +224,39 @@ class TestDriver(IsolatedAsyncioTestCase):
             self.assertIsNone(await k.combine_forward(redis,*k.directions(other,[]),now))
         with patch.object(k.time,'time',return_value=now+2400):
             self.assertIsNone(await k.combine_forward(redis,*k.directions(text,[]),now+2400))
+
+    def test_wait_times(self):
+        for raw,value in [('💬 очередь 10 мин','10 мин'),('💬 Очередь: 40 минут','40 мин'),
+                          ('💬 очередь 15–30 мин','15–30 мин'),('💬 ожидание 10-40 мин','10–40 мин'),
+                          ('💬 Очереди нет','нет'),('Очередь 0 мин','нет'),('очередь до 20 мин','до 20 мин')]:
+            self.assertEqual(k.wait_value(raw),value)
+        for raw in ['🕒 10 мин назад','Очередь · 95','очередь 10 мин назад','Очередь 40–10 мин',
+                    'Очередь 10 машин','Очередь','Очередь 40 мин скидка','Очередь -','15 мин']:
+            self.assertIsNone(k.wait_value(raw))
+        now=int(time.time())
+        c=dict(kind=k.REPORT,ts=now,id=33,at=now-20,until=now+2400,lat=55.784,lon=49.12,
+               brand='Татнефть',address='улица Азина, 101А',grades=['95'])
+        for bad in ([now+1,'40 мин'],[now,'40 мин назад'],[now,'<b>10</b>'],[None,'нет'],[now,''],[now,10]):
+            with self.assertRaises(ValueError):k.validate(dict(c,queue=bad),now)
+        self.assertNotIn('💬',k.render(dict(c,queue=[now-900,'40 мин']),now))
+        self.assertIn('💬 Очереди нет',k.render(dict(c,queue=[now-1,'нет']),now))
+
+    async def test_queue_station_isolation(self):
+        now=int(time.time())
+        plain='⛽ В наличии\n\n🟢 95 — Татнефть\n📍 улица Азина, 101А · 🕒 5 мин назад\n🗺 Проложить маршрут'
+        text=plain.replace('🗺','💬 очередь 15–30 мин\n🗺')
+        cache={}
+        async def put(key,v,ex):cache[key]=v
+        async def get(keys):return [cache.get(key) for key in keys]
+        redis=NS(set=put,mget=get)
+        await k.remember_forward(redis,text,1,timestamp=now-30)
+        self.assertTrue(await k.already_sent(redis,text,now))
+        self.assertFalse(await k.already_sent(redis,text.replace('15–30','40'),now))
+        body,links=await k.combine_forward(redis,*k.directions(plain,[]),now)
+        self.assertEqual(body.count('💬 Очередь 15–30 мин'),1)
+        self.assertEqual(len(links),1)
+        self.assertEqual(links[0].offset,len(body.split('Проложить')[0].encode('utf-16-le'))//2)
+        for other in (plain.replace('101А','102'),plain.replace('Татнефть','Ирбис')):
+            self.assertIsNone(await k.combine_forward(redis,*k.directions(other,[]),now))
+        with patch.object(k.time,'time',return_value=now+600):
+            self.assertIsNone(await k.combine_forward(redis,*k.directions(plain,[]),now+600))
