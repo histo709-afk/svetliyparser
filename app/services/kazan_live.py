@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 
 
 # A separately authorized freshness notice can never be rendered as available.
+REPORT = 'kazan-reported-v1'
 NOTICE = 'kazan-status-unconfirmed'
 MSK = timezone(timedelta(hours=3))
 
@@ -58,7 +59,7 @@ def validate(card, now):
         if type(card.get('post')) is not int or card['post'] <= 0:
             raise ValueError()
         return
-    if card.get('kind') not in ('kazan-petrol-v2', NOTICE) or type(card.get('id')) is not int or card['id'] <= 0:
+    if card.get('kind') not in ('kazan-petrol-v2', REPORT, NOTICE) or type(card.get('id')) is not int or card['id'] <= 0:
         raise ValueError()
     if not all(type(card[k]) in (int,float) and math.isfinite(card[k]) for k in ('lat','lon','at','until')):
         raise ValueError()
@@ -94,8 +95,9 @@ def render(c, now):
                 f'🕒 На {stamp} свежего подтверждения наличия АИ-92 и АИ-95 нет. '
                 'Вечерняя отметка уже устарела. Перед поездкой уточните наличие на АЗС.\n\n'
                 f'🗺 <a href="{html.escape(url)}">Проложить маршрут</a>')
+    qualifier = ' (по отметке)' if c['kind'] == REPORT else ''
     return ('⛽ <b>В наличии</b>\n\n'
-            f"🟢 {', '.join(c['grades'])} — {html.escape(c['brand'])}\n"
+            f"🟢 {', '.join(c['grades'])} — {html.escape(c['brand'])}{qualifier}\n"
             f"📍 {html.escape(c['address'])} · 🕒 {age}\n"
             f'🗺 <a href="{html.escape(url)}">Проложить маршрут</a>')
 
@@ -253,6 +255,18 @@ async def deliver(client,bot,redis,c):
     log.info('kazan_driver_sent dest=%s post=%s station=%s',DEST,sent.message_id,c['id'])
     for grade in grades:
         await redis.set(address_key(c['address'],grade),str(sent.message_id),ex=2701)
+    if c['kind'] == REPORT:
+        # Keep the existing reservation even if the read-back is temporarily unavailable.
+        verified = False
+        try:
+            check = await asyncio.wait_for(client.get_messages(peer, ids=sent.message_id), timeout=4)
+            expected = route_url(c['address'], (c['lat'], c['lon']))
+            verified = bool(check and check.message == sent.text and
+                            [e.url for e in check.entities or [] if getattr(e,'url',None)] == [expected])
+        except Exception as exc:
+            log.warning('kazan_report_readback_error post=%s type=%s', sent.message_id, type(exc).__name__)
+        log.info('kazan_report_receipt post=%s verified=%s',sent.message_id,verified)
+        return dict(state='sent',post=sent.message_id,verified=verified)
     return dict(state='sent',post=sent.message_id)
 
 

@@ -95,3 +95,26 @@ class TestDriver(IsolatedAsyncioTestCase):
             self.assertNotIn('назад',body)
             self.assertEqual(body.count('https://'),1)
             self.assertIn('https://yandex.ru/maps/?mode=routes',body)
+
+    async def test_reported_petrol(self):
+        now=int(time.time())
+        c=dict(kind=k.REPORT,ts=now,id=33,at=now-60,until=now+2500,lat=55.784,lon=49.12,
+               brand='Татнефть',address='улица Азина, 101А',grades=['95'])
+        k.validate(c,now)
+        text=k.render(c,now)
+        self.assertIn('95 — Татнефть (по отметке)',text)
+        self.assertEqual(text.count('https://'),1)
+        self.assertNotIn('по отметке',k.render(dict(c,kind='kazan-petrol-v2'),now))
+        with self.assertRaises(ValueError):
+            k.validate(dict(c,at=now-2701),now)
+        url=k.route_url(c['address'],(c['lat'],c['lon']))
+        client=NS(get_messages=AsyncMock(side_effect=[
+            [NS(message='',entities=[],date=datetime.now(timezone.utc))],
+            NS(message=text,entities=[NS(url=url)])]))
+        ack=NS(text=text,message_id=123)
+        bot=NS(send_message=AsyncMock(return_value=ack))
+        redis=NS(set=AsyncMock(return_value=True))
+        with patch.object(k,'verify',AsyncMock(return_value=(object(),'test'))):
+            result=await k.deliver(client,bot,redis,c)
+        self.assertEqual(result,dict(state='sent',post=123,verified=True))
+        self.assertEqual(bot.send_message.call_args.kwargs['chat_id'],k.DEST)
