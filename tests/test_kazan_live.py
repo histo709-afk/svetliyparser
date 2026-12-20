@@ -80,3 +80,18 @@ class TestDriver(IsolatedAsyncioTestCase):
                     msg.date=datetime.fromtimestamp(date,k.MSK)
                     msg.message=text
                     self.assertEqual((await (await post(note)).json())['state'],'duplicate')
+
+    async def test_dec20_bulletins(self):
+        day=int(datetime(2026,12,20,12,tzinfo=k.MSK).timestamp())
+        for station in k.BULLETINS:
+            c=dict(kind='bulletin-send',station=station,ts=day)
+            k.validate(c,day)
+            for bad in [dict(c,text='x'),dict(c,station='other'),dict(c,ts=day-100)]:
+                with self.assertRaises(ValueError):k.validate(bad,day)
+            with self.assertRaises(ValueError):k.validate(dict(c,ts=day+86400),day+86400)
+            body=k.bulletin(station)
+            self.assertIn('наличие сейчас не подтверждено',body)
+            self.assertNotIn('В наличии',body)
+            self.assertNotIn('назад',body)
+            self.assertEqual(body.count('https://'),1)
+            self.assertIn('https://yandex.ru/maps/?mode=routes',body)

@@ -28,9 +28,30 @@ NOTICE = 'kazan-status-unconfirmed'
 MSK = timezone(timedelta(hours=3))
 
 
+# One-off editorial status cards. These are never availability claims.
+BULLETINS = {
+    'm7-784': ('М-7, 784-й км, 1', 'АИ-92', (55.83808459, 48.85037005)),
+    'zalesnaya-2v': ('ул. Залесная, 2В', 'АИ-92, АИ-95, АИ-98', (55.84623501, 48.91591787)),
+}
+
+
+def bulletin(name):
+    place, grades, coords = BULLETINS[name]
+    link = route_url(place, coords)
+    return (f'⛽ <b>Татнефть</b>\n📍 {place}\n\n'
+            f'🟡 {grades} — наличие сейчас не подтверждено.\n'
+            'Перед поездкой уточните наличие на АЗС.\n\n'
+            f'🗺 <a href="{html.escape(link)}">Проложить маршрут</a>')
+
+
 def validate(card, now):
     if not isinstance(card, dict) or type(card.get('ts')) is not int or abs(now-card['ts']) > 60:
         raise ValueError()
+    if card.get('kind') in ('bulletin-preview','bulletin-send'):
+        if (set(card) != {'kind','ts','station'} or card['station'] not in BULLETINS
+                or datetime.fromtimestamp(now,MSK).date().isoformat() != '2026-12-20'):
+            raise ValueError()
+        return
     if card.get('kind') == 'check':
         return
     if card.get('kind') in ('route-preview','route-refresh'):
@@ -176,6 +197,30 @@ async def deliver(client,bot,redis,c):
         return dict(state='ready',channel=DEST,bot=username,can_post=True,latest=history[0].id)
     now=time.time()
     validate(c,now)
+    if c['kind'] in ('bulletin-preview','bulletin-send'):
+        name=c['station']
+        place,_,coords=BULLETINS[name]
+        link=route_url(place,coords)
+        body=bulletin(name)
+        for msg in history:
+            if now-msg.date.timestamp()>4*3600:
+                continue
+            if (address(place) in address(msg.message or '') or
+                    any(getattr(e,'url',None)==link for e in msg.entities or [])):
+                return dict(state='duplicate',post=msg.id)
+        if c['kind']=='bulletin-preview':
+            return dict(state='preview',body=body)
+        key=f'kzn:notice:{name}:20261220'
+        if not await redis.set(key,'pending',nx=True,ex=86400):
+            return dict(state='reserved')
+        sent=await bot.send_message(chat_id=DEST,text=body,parse_mode='HTML',
+                                    disable_web_page_preview=True)
+        await redis.set(key,str(sent.message_id),ex=86400)
+        log.info('kazan_notice_sent dest=%s post=%s',DEST,sent.message_id)
+        check=await client.get_messages(peer,ids=sent.message_id)
+        ok=bool(check and check.message==sent.text and
+                [e.url for e in check.entities or [] if getattr(e,'url',None)]==[link])
+        return dict(state='verified' if ok else 'sent',post=sent.message_id)
     if c['kind'] in ('route-preview','route-refresh'):
         return await refresh_route(client,bot,peer,history[0],c)
     if c['kind'] == NOTICE:
