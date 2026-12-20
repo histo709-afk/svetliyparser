@@ -53,7 +53,7 @@ class TestDriver(IsolatedAsyncioTestCase):
                 bot.send_message.assert_awaited_once()
                 args=bot.send_message.call_args.kwargs
                 self.assertEqual(args['chat_id'],k.DEST)
-                self.assertIn('🟢 95 — Татнефть',args['text'])
+                self.assertIn('🟢 АИ-95 — есть',args['text'])
                 self.assertIn('https://yandex.ru/maps/',args['text'])
                 self.assertTrue(args['disable_web_page_preview'])
                 self.assertTrue(args['text'].endswith('>Проложить маршрут</a>'))
@@ -102,7 +102,8 @@ class TestDriver(IsolatedAsyncioTestCase):
                brand='Татнефть',address='улица Азина, 101А',grades=['95'])
         k.validate(c,now)
         text=k.render(c,now)
-        self.assertIn('95 — Татнефть (по отметке)',text)
+        self.assertIn('🟢 АИ-95 — есть',text)
+        self.assertIn('⚪ АИ-92 — наличие неизвестно',text)
         self.assertEqual(text.count('https://'),1)
         self.assertNotIn('по отметке',k.render(dict(c,kind='kazan-petrol-v2'),now))
         with self.assertRaises(ValueError):
@@ -125,8 +126,8 @@ class TestDriver(IsolatedAsyncioTestCase):
                brand='Татнефть',address='улица Азина, 101А',grades=['95'])
         k.validate(c,now)
         text=k.render(c,now)
-        self.assertIn('Нет в наличии',text)
-        self.assertIn('🔴 95 — Татнефть (по отметке)',text)
+        self.assertIn('⚪ АИ-92 — наличие неизвестно',text)
+        self.assertIn('🔴 АИ-95 — нет',text)
         self.assertEqual(text.count('https://'),1)
         def msg(mark,at):
             title='Нет в наличии' if mark=='🔴' else 'В наличии'
@@ -221,9 +222,13 @@ class TestDriver(IsolatedAsyncioTestCase):
         self.assertIn('💬 очередь 5 мин',body)
         self.assertEqual(links[0].offset,len(body.split('Проложить')[0].encode('utf-16-le'))//2)
         for other in (text.replace('101А','102'),text.replace('Татнефть','Ирбис')):
-            self.assertIsNone(await k.combine_forward(redis,*k.directions(other,[]),now))
+            body,_=await k.combine_forward(redis,*k.directions(other,[]),now)
+            self.assertIn('⚪ АИ-92 — наличие неизвестно',body)
+            self.assertNotIn('🔴',body)
+            self.assertNotIn('15–30',body)
         with patch.object(k.time,'time',return_value=now+2400):
-            self.assertIsNone(await k.combine_forward(redis,*k.directions(text,[]),now+2400))
+            body,_=await k.combine_forward(redis,*k.directions(text,[]),now+2400)
+            self.assertIn('⚪ АИ-92 — наличие неизвестно',body)
 
     def test_wait_times(self):
         for raw,value in [('💬 очередь 10 мин','10 мин'),('💬 Очередь: 40 минут','40 мин'),
@@ -257,6 +262,32 @@ class TestDriver(IsolatedAsyncioTestCase):
         self.assertEqual(len(links),1)
         self.assertEqual(links[0].offset,len(body.split('Проложить')[0].encode('utf-16-le'))//2)
         for other in (plain.replace('101А','102'),plain.replace('Татнефть','Ирбис')):
-            self.assertIsNone(await k.combine_forward(redis,*k.directions(other,[]),now))
+            body,_=await k.combine_forward(redis,*k.directions(other,[]),now)
+            self.assertIn('⚪ АИ-92 — наличие неизвестно',body)
+            self.assertNotIn('🔴',body)
+            self.assertNotIn('15–30',body)
         with patch.object(k.time,'time',return_value=now+600):
-            self.assertIsNone(await k.combine_forward(redis,*k.directions(plain,[]),now+600))
+            body,_=await k.combine_forward(redis,*k.directions(plain,[]),now+600)
+            self.assertNotIn('💬',body)
+
+    async def test_pobedy_unknown_is_not_a_negative_report(self):
+        now=int(time.time())
+        for address,grades in [('пр-т Победы, 11',['95']),('пр-т Победы, 155А',['95','98']),
+                               ('пр-т Победы, 11',['92']),('пр-т Победы, 155А',['98'])]:
+            c=dict(kind=k.REPORT,at=now-180,lat=55.784,lon=49.12,
+                   brand='ТАИФ-НК',address=address,grades=grades)
+            raw=k.render(c,now)
+            self.assertEqual(raw.count('Проложить маршрут'),1)
+            self.assertNotIn('🔴',raw)
+            self.assertEqual(set(k.status_rows(raw,now)[1]),set(grades))
+            for g in ['92','95']:
+                self.assertEqual(raw.count('АИ-'+g+' —'),1)
+                if g not in grades:
+                    self.assertIn(f'⚪ АИ-{g} — наличие неизвестно',raw)
+                    msg=NS(message=raw,date=datetime.fromtimestamp(now,timezone.utc),entities=[],id=33)
+                    self.assertFalse(k.recent_grades(dict(c,kind=k.EMPTY,grades=[g]),[msg],now))
+        plain='⛽ В наличии\n\n🟢 95 — ТАИФ-НК (по отметке)\n📍 пр-т Победы, 11 · 🕒 6 мин назад\n🗺 Проложить маршрут'
+        body,links=await k.combine_forward(None,*k.directions(plain,[]),now)
+        self.assertIn('⚪ АИ-92 — наличие неизвестно',body)
+        self.assertIn('🟢 АИ-95 — есть',body)
+        self.assertEqual(len(links),1)

@@ -172,8 +172,13 @@ def validate(card, now):
 
 
 def station_text(brand, place, rows, now):
+    if not rows:
+        raise ValueError('no observations')
     lines=['⛽ '+brand,'']
-    for grade in sorted(rows,key=lambda g:(rows[g][0]=='out',int(g))):
+    for grade in sorted(set(rows) | {'92','95'},key=int):
+        if grade not in rows:
+            lines.append(f'⚪ АИ-{grade} — наличие неизвестно')
+            continue
         mark,at=rows[grade]
         if not 0<=now-at<2700:
             raise ValueError('expired observation')
@@ -185,26 +190,17 @@ def station_text(brand, place, rows, now):
 
 
 def render(c, now):
-    mins = int((now-c['at'])//60)
-    age = f'{mins} мин назад' if mins else f"{max(0,int(now-c['at']))} сек назад"
     url = route_url(c['address'], (c['lat'], c['lon']))
     wait=fresh_wait(c.get('queue'),now)
     extra='\n'+html.escape(queue_line(wait[1])) if wait else ''
-    if c['kind'] == STATION:
-        body=station_text(c['brand'],c['address'],c['observations'],now)
-        return f'{html.escape(body)}{extra}\n🗺 <a href="{html.escape(url)}">Проложить маршрут</a>'
     if c['kind'] == NOTICE:
         stamp = datetime.fromtimestamp(c['at'], MSK).strftime('%H:%M')
         return ('⛽ <b>Татнефть</b>\n📍 Чистопольская улица, 46А\n\n'
                 f'🕒 На {stamp} свежего подтверждения наличия АИ-92 и АИ-95 нет. '
                 'Вечерняя отметка уже устарела. Перед поездкой уточните наличие на АЗС.\n\n'
                 f'🗺 <a href="{html.escape(url)}">Проложить маршрут</a>')
-    qualifier = ' (по отметке)' if c['kind'] in (REPORT, EMPTY) else ''
-    title, color = ('Нет в наличии', '🔴') if c['kind'] == EMPTY else ('В наличии', '🟢')
-    return (f'⛽ <b>{title}</b>\n\n'
-            f"{color} {', '.join(c['grades'])} — {html.escape(c['brand'])}{qualifier}\n"
-            f"📍 {html.escape(c['address'])} · 🕒 {age}{extra}\n"
-            f'🗺 <a href="{html.escape(url)}">Проложить маршрут</a>')
+    body=station_text(c['brand'],c['address'],card_rows(c),now)
+    return f'{html.escape(body)}{extra}\n🗺 <a href="{html.escape(url)}">Проложить маршрут</a>'
 
 
 def address(s):
@@ -238,11 +234,20 @@ def status_rows(text, posted):
     if not lines or not lines[0].startswith('⛽') or text.count('📍')!=1:
         return None
     rows={}
+    missing=set()
     for line in lines[1:]:
         if line.startswith('📍'):
-            return (line[1:].strip(),rows) if len(rows)>=2 else None
+            if not rows or len(rows)+len(missing)<2:
+                return None
+            return line[1:].strip(),rows
+        unknown=re.fullmatch(r'⚪️? АИ-(92|95) — наличие неизвестно',line)
+        if unknown:
+            if unknown[1] in missing or unknown[1] in rows:
+                return None
+            missing.add(unknown[1])
+            continue
         match=re.fullmatch(r'(🟢|🔴) АИ-(92|95|98|100) — (есть|нет) · 🕒 \d{1,2} (мин|сек) назад',line)
-        if not match or match[2] in rows or (match[1]=='🟢')!=(match[3]=='есть'):
+        if not match or match[2] in missing or match[2] in rows or (match[1]=='🟢')!=(match[3]=='есть'):
             return None
         rows[match[2]]=('in' if match[1]=='🟢' else 'out',observed_at(line,posted))
     return None
@@ -387,8 +392,8 @@ async def combine_forward(redis,text,entities,posted):
     place=place.strip()
     if not rows or any(not 0<=now-at<2700 for mark,at in rows.values()):
         return None
-    known=await context_rows(redis,brand,place,now)
-    queued=await cached_wait(redis,brand,place,now)
+    known=await context_rows(redis,brand,place,now) if redis is not None else {}
+    queued=await cached_wait(redis,brand,place,now) if redis is not None else None
     value=forward_wait(text)
     line=lines[3] if len(lines)==5 else ''
     if value:
@@ -400,12 +405,6 @@ async def combine_forward(redis,text,entities,posted):
             line=queue_line(value)
     elif not line and queued:
         line=queue_line(queued[1])
-    if not (known.keys()-rows.keys()):
-        if line==(lines[3] if len(lines)==5 else ''):
-            return None
-        body='\n'.join([lines[0],'',lines[1],lines[2]]+([line] if line else []))+'\n🗺 '
-        label='Проложить маршрут'
-        return body+label,[MessageEntityTextUrl(len(add_surrogate(body)),len(label),links[0])]
     for g,value in rows.items():
         if g not in known or value[1]>known[g][1]:
             known[g]=value
@@ -568,7 +567,7 @@ async def deliver(client,bot,redis,c):
     if new_wait:
         await save_wait(redis,c['brand'],c['address'],new_wait,now)
         log.info('kazan_queue_sent post=%s',sent.message_id)
-    if c['kind'] in (REPORT, EMPTY, STATION) or len(rows)>1 or new_wait:
+    if c['kind'] in (REPORT, EMPTY, STATION, 'kazan-petrol-v2'):
         # Keep the existing reservation even if the read-back is temporarily unavailable.
         verified = False
         try:

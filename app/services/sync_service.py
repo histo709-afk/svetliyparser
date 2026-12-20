@@ -719,6 +719,10 @@ async def _process_single_message(
                                                 msg_text, kept_entities = combined
                             except Exception as exc:
                                 log.warning("kazan_driver_lookup_failed", reason=type(exc).__name__)
+                                if not reply_to and (message.media is None or getattr(message, "web_preview", None)):
+                                    combined = await combine_forward(None, original_card, kept_entities, posted)
+                                    if combined:
+                                        msg_text, kept_entities = combined
                             dest_msg_id = await send_copy()
                             if dest_msg_id and '📍' in msg_text:
                                 try:
@@ -791,6 +795,11 @@ async def handle_edited_message(
                     if kazan_routes.is_route(source_channel_id, copy.dest_channel_id):
                         updated, links = kazan_routes.directions(text, entities)
                         if links is not entities:
+                            from app.services.kazan_live import combine_forward
+                            observed = getattr(message, "edit_date", None) or message.date
+                            combined = await combine_forward(None, updated, links, observed.timestamp())
+                            if combined:
+                                updated, links = combined
                             await telethon_client.edit_message(
                                 entity=copy.dest_channel_id, message=copy.dest_message_id,
                                 text=updated, formatting_entities=links, link_preview=False,
