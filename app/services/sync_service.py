@@ -19,7 +19,7 @@ from app.database import async_session_factory
 from app.repositories.channel_repo import ChannelRepository
 from app.repositories.message_repo import MessageRepository
 from app.repositories.route_repo import RouteRepository
-from app.services import ufa_fuel
+from app.services import ufa_fuel, kazan_routes
 from app.services.forwarder import (
     send_fuel_card,
     CAPTION_LIMIT,
@@ -548,9 +548,12 @@ async def _flush_album(
                 if getattr(route, "strip_footer", False):
                     caption = _strip_footer(caption)
                 caption_entities = None
+                if kazan_routes.is_route(source_channel_id, dest.telegram_id):
+                    caption, links = kazan_routes.directions(caption, [])
+                    caption_entities = convert_entities(links, len(add_surrogate(caption)))
                 if getattr(dest, "sign_source", False):
                     caption, caption_entities = with_source_signature(
-                        caption, None, source.title or str(source_channel_id),
+                        caption, caption_entities, source.title or str(source_channel_id),
                         source_link(source), CAPTION_LIMIT,
                     )
                 reply_to = await _resolve_reply_to(
@@ -673,6 +676,9 @@ async def _process_single_message(
                         stripped = _strip_footer(msg_text)
                         kept_entities = _remap_entities_after_edit(kept_entities, before_strip, add_surrogate(stripped))
                         msg_text = stripped
+                    kaz_routes = kazan_routes.is_route(source_channel_id, dest.telegram_id)
+                    if kaz_routes:
+                        msg_text, kept_entities = kazan_routes.directions(msg_text, kept_entities)
                     entities = convert_entities(kept_entities, len(add_surrogate(msg_text))) if kept_entities else None
                     if getattr(dest, "sign_source", False):
                         limit = TEXT_LIMIT if getattr(message, "media", None) is None else CAPTION_LIMIT
@@ -687,12 +693,16 @@ async def _process_single_message(
                     )
                     log.info("sending_message", src=source_channel_id, msg=message.id, dest=dest.telegram_id)
                     async def send_copy():
+                        if (kaz_routes and any('mode=routes' in (getattr(e,'url',None) or '') for e in kept_entities)
+                                and (message.media is None or getattr(message, 'web_preview', None))
+                                and not reply_to):
+                            return await send_fuel_card(dest.telegram_id, msg_text, kept_entities)
                         return await send_message(
                             telethon_client, message, dest.telegram_id, override_text=msg_text,
                             reply_to_message_id=reply_to, entities=entities,
                             reply_markup=convert_reply_markup(getattr(message, "reply_markup", None)),
                         )
-                    if (source_channel_id, dest.telegram_id) == (-1003971549560, -1004489362200):
+                    if kaz_routes:
                         from app.services.kazan_live import LOCK, already_sent
                         async with LOCK:
                             try:
@@ -764,6 +774,14 @@ async def handle_edited_message(
                             card = ufa_fuel.clean_card(text, entities, editing=True)
                             if card:
                                 await send_fuel_card(copy.dest_channel_id, *card, edit_id=copy.dest_message_id)
+                            continue
+                    if kazan_routes.is_route(source_channel_id, copy.dest_channel_id):
+                        updated, links = kazan_routes.directions(text, entities)
+                        if links is not entities:
+                            await telethon_client.edit_message(
+                                entity=copy.dest_channel_id, message=copy.dest_message_id,
+                                text=updated, formatting_entities=links, link_preview=False,
+                            )
                             continue
                     await telethon_client.edit_message(
                         entity=copy.dest_channel_id,
@@ -1107,9 +1125,12 @@ async def _process_album_poll(
                 if getattr(route, "strip_footer", False):
                     first_text = _strip_footer(first_text)
                 caption_entities = None
+                if kazan_routes.is_route(source_channel_id, dest.telegram_id):
+                    first_text, links = kazan_routes.directions(first_text, [])
+                    caption_entities = convert_entities(links, len(add_surrogate(first_text)))
                 if getattr(dest, "sign_source", False):
                     first_text, caption_entities = with_source_signature(
-                        first_text, None, source.title or str(source_channel_id),
+                        first_text, caption_entities, source.title or str(source_channel_id),
                         source_link(source), CAPTION_LIMIT,
                     )
                 reply_to = await _resolve_reply_to(

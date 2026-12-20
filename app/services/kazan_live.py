@@ -16,7 +16,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from telethon.utils import get_peer_id
 
-DEST = -1004489362200
+from app.services.kazan_routes import DEST, route_url, directions
 CHANNEL = 'benzin_kzn'
 KEY = Ed25519PublicKey.from_public_bytes(base64.b64decode('CwzQLlCf89UwUMPwaKdCD0MO9WmjIjtVsh7n8fTo2/0='))
 LOCK = asyncio.Lock()
@@ -32,6 +32,10 @@ def validate(card, now):
     if not isinstance(card, dict) or type(card.get('ts')) is not int or abs(now-card['ts']) > 60:
         raise ValueError()
     if card.get('kind') == 'check':
+        return
+    if card.get('kind') in ('route-preview','route-refresh'):
+        if type(card.get('post')) is not int or card['post'] <= 0:
+            raise ValueError()
         return
     if card.get('kind') not in ('kazan-petrol-v2', NOTICE) or type(card.get('id')) is not int or card['id'] <= 0:
         raise ValueError()
@@ -62,7 +66,7 @@ def validate(card, now):
 def render(c, now):
     mins = int((now-c['at'])//60)
     age = f'{mins} мин назад' if mins else f"{max(0,int(now-c['at']))} сек назад"
-    url = f"https://yandex.ru/maps/?pt={c['lon']:.6f},{c['lat']:.6f}&z=17&rtext=~{c['lat']:.6f},{c['lon']:.6f}&rtt=auto"
+    url = route_url(c['address'], (c['lat'], c['lon']))
     if c['kind'] == NOTICE:
         stamp = datetime.fromtimestamp(c['at'], MSK).strftime('%H:%M')
         return ('⛽ <b>Татнефть</b>\n📍 Чистопольская улица, 46А\n\n'
@@ -128,6 +132,41 @@ async def verify(client,bot):
     return peer,me.username
 
 
+async def refresh_route(client, bot, peer, message, request):
+    """Only retarget the existing map pin of the latest text card. Never repost."""
+    from app.services.forwarder import convert_entities
+    if message.id != request['post'] or getattr(message, 'file', None) or getattr(message, 'reply_markup', None):
+        return dict(state='not_eligible')
+    before = message.message or ''
+    original = message.entities or []
+    text, entities = directions(before, original)
+    old = [e for e in original if getattr(e,'url',None)]
+    new = [e for e in entities if getattr(e,'url',None)]
+    if text != before or len(old) != 1 or len(new) != 1 or 'mode=routes' not in new[0].url:
+        return dict(state='not_card')
+    link = new[0].url
+    result = dict(post=message.id, route=link)
+    if old[0].url == link:
+        return dict(state='verified', **result)
+    old_url = urlsplit(old[0].url)
+    if (old_url.hostname != 'yandex.ru' or old_url.scheme != 'https'
+            or 'pt' not in parse_qs(old_url.query)
+            or parse_qs(old_url.query)['pt'] != parse_qs(urlsplit(link).query).get('pt')):
+        return dict(state='pin_mismatch')
+    if request['kind'] == 'route-preview':
+        return dict(state='preview', **result)
+    if request.get('route') != link:
+        raise ValueError()
+    await bot.edit_message_text(chat_id=DEST, message_id=message.id, text=before,
+                                entities=convert_entities(entities, len(before.encode('utf-16-le'))//2),
+                                parse_mode=None, disable_web_page_preview=True)
+    check = await client.get_messages(peer, ids=message.id)
+    if check and check.message == before and any(getattr(e,'url',None)==link for e in check.entities or []):
+        log.info('kazan_route_updated dest=%s post=%s', DEST, message.id)
+        return dict(state='verified', **result)
+    return dict(state='check_again', post=message.id)
+
+
 async def deliver(client,bot,redis,c):
     peer,username=await verify(client,bot)
     history=await client.get_messages(peer,limit=100)
@@ -137,6 +176,8 @@ async def deliver(client,bot,redis,c):
         return dict(state='ready',channel=DEST,bot=username,can_post=True,latest=history[0].id)
     now=time.time()
     validate(c,now)
+    if c['kind'] in ('route-preview','route-refresh'):
+        return await refresh_route(client,bot,peer,history[0],c)
     if c['kind'] == NOTICE:
         key = f"kzn:notice:{c['id']}:20261219"
         for m in history:
