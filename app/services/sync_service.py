@@ -703,14 +703,20 @@ async def _process_single_message(
                             reply_markup=convert_reply_markup(getattr(message, "reply_markup", None)),
                         )
                     if kaz_routes:
-                        from app.services.kazan_live import LOCK, already_sent, remember_forward
+                        from app.services.kazan_live import LOCK, already_sent, combine_forward, remember_forward
+                        original_card = msg_text
+                        posted = message.date.timestamp() if message.date else time.time()
                         async with LOCK:
                             try:
                                 async with asyncio.timeout(2):
                                     async with await _get_redis() as store:
-                                        if await already_sent(store, msg_text):
+                                        if await already_sent(store, msg_text, posted):
                                             log.info("kazan_driver_duplicate", msg=message.id)
                                             return
+                                        if not reply_to and (message.media is None or getattr(message, "web_preview", None)):
+                                            combined = await combine_forward(store, msg_text, kept_entities, posted)
+                                            if combined:
+                                                msg_text, kept_entities = combined
                             except Exception as exc:
                                 log.warning("kazan_driver_lookup_failed", reason=type(exc).__name__)
                             dest_msg_id = await send_copy()
@@ -718,7 +724,7 @@ async def _process_single_message(
                                 try:
                                     async with asyncio.timeout(2):
                                         async with await _get_redis() as store:
-                                            await remember_forward(store,msg_text,dest_msg_id)
+                                            await remember_forward(store,original_card,dest_msg_id,timestamp=posted)
                                 except Exception as exc:
                                     log.warning("kazan_status_store_failed", reason=type(exc).__name__)
                     else:

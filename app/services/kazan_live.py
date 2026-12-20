@@ -26,6 +26,8 @@ log = logging.getLogger(__name__)
 # A separately authorized freshness notice can never be rendered as available.
 REPORT = 'kazan-reported-v1'
 EMPTY = 'kazan-empty-v1'
+STATION = 'kazan-station-v1'
+GRADES = ('92','95','98','100')
 NOTICE = 'kazan-status-unconfirmed'
 MSK = timezone(timedelta(hours=3))
 
@@ -60,7 +62,7 @@ def validate(card, now):
         if type(card.get('post')) is not int or card['post'] <= 0:
             raise ValueError()
         return
-    if card.get('kind') not in ('kazan-petrol-v2', REPORT, EMPTY, NOTICE) or type(card.get('id')) is not int or card['id'] <= 0:
+    if card.get('kind') not in ('kazan-petrol-v2', REPORT, EMPTY, STATION, NOTICE) or type(card.get('id')) is not int or card['id'] <= 0:
         raise ValueError()
     if not all(type(card[k]) in (int,float) and math.isfinite(card[k]) for k in ('lat','lon','at','until')):
         raise ValueError()
@@ -86,10 +88,40 @@ def validate(card, now):
         raise ValueError()
 
 
+    if card['kind'] == STATION:
+        rows = card['observations']
+        if not isinstance(rows,dict) or set(rows) != set(card['grades']):
+            raise ValueError()
+        for row in rows.values():
+            if not isinstance(row,list) or len(row)!=2 or row[0] not in ('in','out'):
+                raise ValueError()
+            at=row[1]
+            if type(at) not in (int,float) or not 0 <= now-at < 2700 or card['until']>at+2700:
+                raise ValueError()
+        if card['at'] != max(row[1] for row in rows.values()):
+            raise ValueError()
+
+
+def station_text(brand, place, rows, now):
+    lines=['⛽ '+brand,'']
+    for grade in sorted(rows,key=lambda g:(rows[g][0]=='out',int(g))):
+        mark,at=rows[grade]
+        if not 0<=now-at<2700:
+            raise ValueError('expired observation')
+        age=int(now-at)
+        elapsed=f'{age//60} мин' if age>=60 else f'{age} сек'
+        icon,state=('🟢','есть') if mark=='in' else ('🔴','нет')
+        lines.append(f'{icon} АИ-{grade} — {state} · 🕒 {elapsed} назад')
+    return '\n'.join(lines+['📍 '+place])
+
+
 def render(c, now):
     mins = int((now-c['at'])//60)
     age = f'{mins} мин назад' if mins else f"{max(0,int(now-c['at']))} сек назад"
     url = route_url(c['address'], (c['lat'], c['lon']))
+    if c['kind'] == STATION:
+        body=station_text(c['brand'],c['address'],c['observations'],now)
+        return f'{html.escape(body)}\n🗺 <a href="{html.escape(url)}">Проложить маршрут</a>'
     if c['kind'] == NOTICE:
         stamp = datetime.fromtimestamp(c['at'], MSK).strftime('%H:%M')
         return ('⛽ <b>Татнефть</b>\n📍 Чистопольская улица, 46А\n\n'
@@ -126,19 +158,42 @@ def observed_at(text,posted):
     return posted-int(age[1])*(60 if age[2]=='мин' else 1) if age else posted
 
 
-def recent_grades(c, history, now, exact=None):
-    # History is newest first. An intervening red card supersedes older green ones.
-    current='out' if c['kind']==EMPTY else 'in'
+def status_rows(text, posted):
+    parsed=status_line(text)
+    if parsed:
+        mark,place,grades=parsed
+        return place,{g:(mark,observed_at(text,posted)) for g in grades}
+    lines=[x.strip() for x in text.splitlines() if x.strip()]
+    if not lines or not lines[0].startswith('⛽') or text.count('📍')!=1:
+        return None
+    rows={}
+    for line in lines[1:]:
+        if line.startswith('📍'):
+            return (line[1:].strip(),rows) if len(rows)>=2 else None
+        match=re.fullmatch(r'(🟢|🔴) АИ-(92|95|98|100) — (есть|нет) · 🕒 \d{1,2} (мин|сек) назад',line)
+        if not match or match[2] in rows or (match[1]=='🟢')!=(match[3]=='есть'):
+            return None
+        rows[match[2]]=('in' if match[1]=='🟢' else 'out',observed_at(line,posted))
+    return None
+
+
+def card_rows(c):
+    if c['kind']==STATION:
+        return c['observations']
+    return {g:('out' if c['kind']==EMPTY else 'in',c['at']) for g in c['grades']}
+
+
+def recent_grades(c, history, now, exact=None, *, superseded=None):
+    current=card_rows(c)
     latest={}
     for m in history:
         posted=m.date.timestamp()
         if now-posted>2700:
             continue
-        text=m.message or ''
-        parsed=status_line(text)
+        parsed=status_rows(m.message or '',posted)
         if not parsed:
             continue
-        mark,place,grades=parsed
+        place,rows=parsed
         same=address(place)==address(c['address'])
         for e in m.entities or []:
             try:
@@ -147,10 +202,15 @@ def recent_grades(c, history, now, exact=None):
             except (KeyError,ValueError,IndexError):
                 continue
         if same:
-            for g in grades:
-                event_time=(exact or {}).get((g,str(getattr(m,'id',''))),observed_at(text,posted))
-                latest.setdefault(g,(mark,event_time))
-    return {g for g,(mark,at) in latest.items() if mark==current or at>=c['at']}
+            for g,(mark,observed) in rows.items():
+                event_time=(exact or {}).get((g,str(getattr(m,'id',''))),observed)
+                if now-event_time<2700:
+                    latest.setdefault(g,(mark,event_time))
+    if superseded is not None:
+        superseded.update(g for g,(mark,at) in latest.items() if g in current and
+                          mark!=current[g][0] and at>=current[g][1])
+    return {g for g,(mark,at) in latest.items() if g in current and
+            (mark==current[g][0] or at>=current[g][1])}
 
 
 def address_key(place,g):
@@ -169,25 +229,90 @@ def previous(value):
     return mark,float(at)
 
 
-async def already_sent(redis,text):
-    parsed=status_line(text)
+def station_key(brand,place,g):
+    # Include the network and the street type to avoid combining neighbouring sites.
+    from app.services.kazan_routes import key
+    name=brand.removesuffix(' (по отметке)').strip().casefold()
+    digest=hashlib.sha256(repr((name,key(place))).encode()).hexdigest()
+    return f'kzn:station:v1:{digest}:{g}'
+
+
+async def context_rows(redis,brand,place,now):
+    values=await redis.mget([station_key(brand,place,g) for g in GRADES])
+    result={}
+    for g,v in zip(GRADES,values):
+        mark,at=previous(v)
+        if mark in ('in','out') and 0<=now-at<2700:
+            result[g]=(mark,at)
+    return result
+
+
+async def remember_rows(redis,brand,place,rows,post):
+    for grade,(mark,at) in rows.items():
+        value=f"{mark}|{at}|{post}"
+        await redis.set(address_key(place,grade),value,ex=2701)
+        if brand:
+            await redis.set(station_key(brand,place,grade),value,ex=2701)
+
+
+async def already_sent(redis,text,posted=None):
+    parsed=status_rows(text,posted or time.time())
     if not parsed or "очеред" in text.casefold():
         return False
-    mark,place,grades=parsed
-    keys=[address_key(place,g) for g in grades]
+    place,rows=parsed
+    keys=[address_key(place,g) for g in rows]
     if not keys:return False
-    observed=observed_at(text,time.time())
-    return all(old==mark or at>=observed for old,at in map(previous,await redis.mget(keys)))
+    old=await redis.mget(keys)
+    return all(prior==mark or when>=at for (mark,at),(prior,when) in zip(rows.values(),map(previous,old)))
 
 
-async def remember_forward(redis,text,post):
-    parsed=status_line(text)
+def legacy_brand(text):
+    match=re.search(r'(?m)^[🟢🔴][^\n]*?\s+[—–-]\s+([^\n]+)\n📍',text)
+    return match[1].strip() if match else ''
+
+
+async def remember_forward(redis,text,post,*,timestamp=None):
+    parsed=status_rows(text,timestamp or time.time())
     if not parsed or not post or text.count('📍')!=1:
         return
-    mark,place,grades=parsed
-    at=observed_at(text,time.time())
-    for grade in grades:
-        await redis.set(address_key(place,grade),f"{mark}|{at}|{post}",ex=2701)
+    place,rows=parsed
+    brand=legacy_brand(text)
+    prior=await context_rows(redis,brand,place,time.time())
+    updates={g:row for g,row in rows.items() if g not in prior or prior[g][1]<row[1]}
+    await remember_rows(redis,brand,place,updates,post)
+
+
+async def combine_forward(redis,text,entities,posted):
+    """Enrich only plain single-station cards, preserving the original route and queue."""
+    from telethon.helpers import add_surrogate
+    from telethon.tl.types import MessageEntityTextUrl
+    now=time.time()
+    parsed=status_rows(text,posted)
+    brand=legacy_brand(text)
+    links=[e.url for e in entities if getattr(e,'url',None)]
+    if not parsed or not brand or text.count('📍')!=1 or len(links)!=1 or not links[0].startswith('https://yandex.ru/maps/?mode=routes&'):
+        return None
+    lines=[x.strip() for x in text.splitlines() if x.strip()]
+    if len(lines) not in (4,5) or lines[-1].replace('️','')!='🗺 Проложить маршрут' or not lines[2].startswith('📍'):
+        return None
+    if len(lines)==5 and not lines[3].startswith('💬'):
+        return None
+    place,rows=parsed
+    place=place.strip()
+    if not rows or any(not 0<=now-at<2700 for mark,at in rows.values()):
+        return None
+    known=await context_rows(redis,brand,place,now)
+    if not (known.keys()-rows.keys()):
+        return None
+    for g,value in rows.items():
+        if g not in known or value[1]>known[g][1]:
+            known[g]=value
+    body=station_text(brand,place,known,now)
+    if len(lines)==5:
+        body+='\n'+lines[3]
+    body+='\n🗺 '
+    label='Проложить маршрут'
+    return body+label,[MessageEntityTextUrl(len(add_surrogate(body)),len(label),links[0])]
 
 
 async def verify(client,bot):
@@ -288,32 +413,46 @@ async def deliver(client,bot,redis,c):
         await redis.set(key,str(sent.message_id),ex=86400)
         log.info('kazan_notice_sent dest=%s post=%s',DEST,sent.message_id)
         return dict(state='sent',post=sent.message_id)
-    values=await redis.mget([address_key(c['address'],g) for g in c['grades']])
+    incoming=card_rows(c)
+    values=await redis.mget([address_key(c['address'],g) for g in incoming])
     exact={}
-    for g,value in zip(c['grades'],values):
+    for g,value in zip(incoming,values):
         _,at=previous(value)
         if at:
             mid=(value.decode() if isinstance(value,bytes) else value).split('|')[-1]
             exact[g,mid]=at
-    found=recent_grades(c,history,now,exact)
-    found.update(g for (g,_),at in exact.items() if at>=c['at'])
-    mark='out' if c['kind']==EMPTY else 'in'
-    keys={g:f"kzn:obs:v3:{c['id']}:{g}:{mark}:{c['at']}" for g in c['grades'] if g not in found}
-    if not keys:
-        return dict(state='duplicate')
-    grades=[]
-    for g,key in keys.items():
+    known=await context_rows(redis,c['brand'],c['address'],now)
+    superseded=set()
+    found=recent_grades(c,history,now,exact,superseded=superseded)
+    reserved={}
+    for g,(mark,at) in incoming.items():
+        if g in superseded or any(grade==g and prior>=at for (grade,_),prior in exact.items()):
+            continue
+        prior=known.get(g)
+        if prior and prior[1]>=at:
+            continue
+        if g in found or (prior and prior[0]==mark):
+            if prior or c['kind']==STATION:
+                known[g]=(mark,at)
+            continue
+        key=f"kzn:obs:v3:{c['id']}:{g}:{mark}:{at}"
         if await redis.set(key,'pending',nx=True,ex=2701):
-            grades.append(g)
-    if not grades:
+            reserved[g]=(mark,at)
+    if not reserved:
         return dict(state='duplicate')
+    rows={**known,**reserved}
+    if len(rows)>1:
+        outgoing=dict(c,kind=STATION,grades=list(rows),observations=rows)
+    else:
+        mark,at=next(iter(reserved.values()))
+        kind=EMPTY if mark=='out' else (REPORT if c['kind']==STATION else c['kind'])
+        outgoing=dict(c,kind=kind,at=at,grades=list(reserved))
     # A timeout may already have posted. Retain the reservation in that case.
-    sent=await bot.send_message(chat_id=DEST,text=render(dict(c,grades=grades),now),
+    sent=await bot.send_message(chat_id=DEST,text=render(outgoing,now),
                                 parse_mode='HTML',disable_web_page_preview=True)
-    log.info('kazan_driver_sent dest=%s post=%s station=%s',DEST,sent.message_id,c['id'])
-    for grade in grades:
-        await redis.set(address_key(c['address'],grade),f"{mark}|{c['at']}|{sent.message_id}",ex=2701)
-    if c['kind'] in (REPORT, EMPTY):
+    log.info('kazan_driver_sent dest=%s post=%s station=%s combined=%s',DEST,sent.message_id,c['id'],len(rows)>1)
+    await remember_rows(redis,c['brand'],c['address'],rows,sent.message_id)
+    if c['kind'] in (REPORT, EMPTY, STATION) or len(rows)>1:
         # Keep the existing reservation even if the read-back is temporarily unavailable.
         verified = False
         try:

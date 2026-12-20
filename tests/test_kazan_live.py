@@ -151,3 +151,69 @@ class TestDriver(IsolatedAsyncioTestCase):
         await k.remember_forward(store,red.message,101)
         self.assertFalse(await k.already_sent(store,green.message))
         self.assertTrue(await k.already_sent(store,red.message))
+
+    async def test_one_station_mixed(self):
+        now=int(time.time())
+        c=dict(kind=k.STATION,ts=now,id=33,at=now-80,until=now+2440,lat=55.784,lon=49.12,
+               brand='Татнефть',address='улица Азина, 101А',grades=['92','95'],
+               observations={'95':['in',now-80],'92':['out',now-240]})
+        k.validate(c,now)
+        for bad in ({'95':['in',now-80]},dict(c['observations'],**{'92':['out',now-2800]}),
+                    dict(c['observations'],**{'95':['maybe',now-80]})):
+            with self.assertRaises(ValueError):
+                k.validate(dict(c,observations=bad),now)
+        values={}
+        async def cache_set(key,value,ex,nx=False):
+            if nx and key in values:return False
+            values[key]=value
+            return True
+        async def mget(keys):return [values.get(key) for key in keys]
+        redis=NS(set=cache_set,mget=mget)
+        url=k.route_url(c['address'],(c['lat'],c['lon']))
+        history=[NS(message='',entities=[],date=datetime.now(timezone.utc),id=100)]
+        async def send(**kw):
+            body=kw['text'].split('🗺')[0]+'🗺 Проложить маршрут'
+            m=NS(text=body,message=body,id=history[0].id+1,date=datetime.now(timezone.utc),entities=[NS(url=url)])
+            history.insert(0,m)
+            return NS(message_id=m.id,text=m.text)
+        bot=NS(send_message=AsyncMock(side_effect=send))
+        async def get_messages(peer,ids=None,limit=None):
+            return history if ids is None else history[0]
+        client=NS(get_messages=get_messages)
+        with patch.object(k,'verify',AsyncMock(return_value=(object(),'test'))):
+            self.assertTrue((await k.deliver(client,bot,redis,c))['verified'])
+            self.assertEqual((await k.deliver(client,bot,redis,c))['state'],'duplicate')
+            bot.send_message.assert_awaited_once()
+            text=bot.send_message.call_args.kwargs['text']
+            self.assertIn('🟢 АИ-95 — есть · 🕒 1 мин назад',text)
+            self.assertIn('🔴 АИ-92 — нет · 🕒 4 мин назад',text)
+            self.assertEqual(text.count('href='),1)
+            self.assertEqual(text.count('📍'),1)
+            self.assertEqual(k.recent_grades(c,history,now),{'92','95'})
+            self.assertTrue(await k.already_sent(redis,history[0].text))
+            restored=dict(c,kind=k.REPORT,grades=['92'],at=now-10)
+            self.assertTrue((await k.deliver(client,bot,redis,restored))['verified'])
+            self.assertIn('🟢 АИ-92 — есть',history[0].text)
+            self.assertIn('🟢 АИ-95 — есть',history[0].text)
+            self.assertNotIn('🔴',history[0].text)
+            self.assertEqual((await k.deliver(client,bot,redis,c))['state'],'duplicate')
+            self.assertEqual(bot.send_message.await_count,2)
+
+    async def test_forward_station(self):
+        now=int(time.time())
+        text='⛽ В наличии\n\n🟢 95 — Татнефть\n📍 улица Азина, 101А · 🕒 5 мин назад\n💬 очередь 5 мин\n🗺 Проложить маршрут'
+        negative=text.replace('В наличии','Нет в наличии').replace('🟢 95','🔴 92')
+        cache={}
+        async def put(key,v,ex):cache[key]=v
+        async def get(keys):return [cache.get(key) for key in keys]
+        redis=NS(set=put,mget=get)
+        await k.remember_forward(redis,negative,1,timestamp=now-30)
+        body,links=await k.combine_forward(redis,*k.directions(text,[]),now)
+        self.assertIn('🔴 АИ-92 — нет',body)
+        self.assertIn('🟢 АИ-95 — есть',body)
+        self.assertIn('💬 очередь 5 мин',body)
+        self.assertEqual(links[0].offset,len(body.split('Проложить')[0].encode('utf-16-le'))//2)
+        for other in (text.replace('101А','102'),text.replace('Татнефть','Ирбис')):
+            self.assertIsNone(await k.combine_forward(redis,*k.directions(other,[]),now))
+        with patch.object(k.time,'time',return_value=now+2400):
+            self.assertIsNone(await k.combine_forward(redis,*k.directions(text,[]),now+2400))
