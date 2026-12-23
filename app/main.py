@@ -217,10 +217,11 @@ async def main() -> None:
     log.info("database_ready")
     if os.getenv("RAILWAY_SERVICE_ID") == "9f660419-2b43-4fe7-927a-49208f76ccf1":
         try:
-            from app.services.ural_routes import inventory
-            await asyncio.wait_for(inventory(), timeout=10)
+            from app.database import engine
+            from app.services.ural_routes import archive
+            await asyncio.wait_for(archive(engine), timeout=12)
         except Exception as exc:
-            log.error("ural_inventory_failed", reason=type(exc).__name__)
+            log.error("ural_archive_failed", reason=type(exc).__name__)
 
 
     bot = _build_bot()
